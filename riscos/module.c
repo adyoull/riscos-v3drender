@@ -111,9 +111,9 @@ callback_c (void)
       first_irq_due = 0;
       /* (0.27; 0.34 with what it was for) */
       char buf[96], *b = buf, *end = buf + sizeof buf - 1;
-      b = put_str (b, end, "first GPU interrupt: core &");
+      b = put_str (b, end, "first GPU interrupt: core ");
       b = put_hex (b, end, first_core_sts);
-      b = put_str (b, end, ", hub &");
+      b = put_str (b, end, ", hub ");
       b = put_hex (b, end, first_hub_sts);
       b = put_str (b, end, first_active ? ", a job running" : ", no job running");
       *b = 0;

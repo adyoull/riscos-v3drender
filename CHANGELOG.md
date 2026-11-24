@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.35 (not released yet)
+
+- The log's first-interrupt line printed "&&" before each status (0.34). Seen on the owner's Pi.
+
 ## 0.34: no SWIs in IRQ mode (Chris Hughes's CM4 boot) (24 November 2026)
 
 Chris's 0.33 start-up log, two boots:
