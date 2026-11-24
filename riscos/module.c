@@ -41,7 +41,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 34		/* 0.34 */
+#define VERSION 35		/* 0.35 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -76,6 +76,8 @@ static void *private_word;
 /* (0.27) the start-up log and the diagnostic load options */
 static char log_path[200];
 static int no_irq, no_risc3d;			/* (0.27) NoIRQ, NoRISC3D */
+static int early;				/* (0.35) Early: the GPU's memory at load */
+static oserror *gpu_up (void);
 static volatile int first_irq, first_irq_due;
 static volatile uint32_t first_core_sts, first_hub_sts, first_active;	/* (0.34) */
 static void log_text (const char *text);
@@ -328,6 +330,14 @@ hardware_text (char *buf, uint32_t size, uint32_t *need)
   uint32_t high, low, big, super;
   count_pages (&high, &low, &big, &super);
   tput (&t, "GPU memory\t");
+  if (!inited)
+    {
+      /* (0.35) */
+      tput (&t, "none yet: taken when a program first uses the GPU (up to ");
+      tdec (&t, pi4_area_mb);
+      tput (&t, " MB)\n");
+      goto memory_done;
+    }
   tdec (&t, dev->pages_used * 4);
   tput (&t, " KB in use");
   if (!low)
@@ -347,6 +357,7 @@ hardware_text (char *buf, uint32_t size, uint32_t *need)
   tput (&t, ", of ");
   tdec (&t, dev->area_pages / 256);
   tput (&t, " MB\n");
+memory_done:
   tput (&t, "Largest image\t4096 x 4096 (textures and render targets)\n");
   tput (&t, "Desktop 2D\t");
   tput (&t, twod.mode == TWOD_OFF ? "off (*V3DRender 2D on)" : twod.mode == TWOD_ASYNC
@@ -420,6 +431,9 @@ file_open (unsigned *handle)
       *b = 0;
       log_once (1u << 6, buf);
     }
+  oserror *e = gpu_up ();		/* (0.35) the first use */
+  if (e)
+    return e;
   v3d_service (dev);
   int f = v3d_open (dev, this_task ());
   if (f < 0)
@@ -457,6 +471,15 @@ file_close (int f)
 static oserror *
 recover (int all, int report)
 {
+  if (!inited)
+    {
+      if (report)
+	{
+	  write0 ("The GPU hasn't been used since V3DRender was loaded: nothing to reset.");
+	  newline ();
+	}
+      return 0;
+    }
   v3d_cancel_all (dev);
   int closed = 0;
   if (all)
@@ -503,6 +526,12 @@ desktop_2d (int mode)
 {
   if (mode == twod.mode && mode != TWOD_OFF)
     return 0;				/* (off again releases GraphicsV after a stop) */
+  if (mode != TWOD_OFF)
+    {
+      oserror *u = gpu_up ();		/* (0.35) the first use */
+      if (u)
+	return u;
+    }
   if (mode != TWOD_OFF && twod.mode != TWOD_OFF)
     twod_set (TWOD_OFF);		/* (from on to async, or back) */
   oserror *e = twod_set (mode);
@@ -628,7 +657,7 @@ mod_swi (unsigned number, regs *r)
 	r->r[1] = (unsigned) dev->ver;
 	r->r[2] = dev->ident[1];
 	r->r[3] = hz;
-	r->r[4] = dev->area_pages * V3D_PAGE;
+	r->r[4] = inited ? dev->area_pages * V3D_PAGE : pi4_area_mb << 20;	/* (0.35) to be asked for */
 	r->r[5] = dev->pages_used * V3D_PAGE;
 	r->r[6] = (unsigned) n;
 	r->r[7] = (unsigned) "v3d";
@@ -663,7 +692,7 @@ mod_swi (unsigned number, regs *r)
       if (r->r[0] == 0)
 	{
 	  uint32_t page = r->r[1] >> V3D_MMU_PAGE_SHIFT;
-	  r->r[0] = page < dev->area_pages ? dev->pt[page] : 0;
+	  r->r[0] = inited && page < dev->area_pages ? dev->pt[page] : 0;
 	  return 0;
 	}
       if (r->r[0] == 1)
@@ -701,19 +730,21 @@ mod_service (regs *r)
       v3d_irq_disable (dev);
       break;
     case 0xE3:				/* (0.23) Service_PagesUnsafe64 */
-      pages_unsafe ((const uint32_t *) r->r[2], r->r[3], 5);
+      if (inited)
+	pages_unsafe ((const uint32_t *) r->r[2], r->r[3], 5);
       in64 = 1;
       break;
     case 0x8E:				/* Service_PagesUnsafe: inside a 64 one, a subset */
-      if (!in64)
+      if (!in64 && inited)
 	pages_unsafe ((const uint32_t *) r->r[2], r->r[3], 3);
       break;
     case 0x8F:				/* Service_PagesSafe */
-      if (!in64)
+      if (!in64 && inited)
 	pages_safe ((const uint32_t *) r->r[3], (const uint32_t *) r->r[4], r->r[2], 3);
       break;
     case 0xE4:				/* Service_PagesSafe64 */
-      pages_safe ((const uint32_t *) r->r[3], (const uint32_t *) r->r[4], r->r[2], 5);
+      if (inited)
+	pages_safe ((const uint32_t *) r->r[3], (const uint32_t *) r->r[4], r->r[2], 5);
       in64 = 0;
       break;
     case 0x4D:				/* Service_PreModeChange (0.17) */
@@ -979,6 +1010,8 @@ init (const char *tail, void *pw)
     }
   pi4_no_wfi = 0;
   pi4_low_mem = 0;
+  pi4_free_only = 0;
+  early = 0;
   pi4_poll = 0;
   no_irq = no_risc3d = 0;
   first_irq = first_irq_due = 0;
@@ -1000,6 +1033,10 @@ init (const char *tail, void *pw)
 	no_risc3d = 1;
       else if (word_is (t, "lowmem"))
 	pi4_low_mem = 1;
+      else if (word_is (t, "early"))
+	early = 1;			/* (0.35) memory at load, as before */
+      else if (word_is (t, "freeonly"))
+	pi4_free_only = 1;		/* (0.35) never move another module's pages */
       else if (t[0] == '2' && (t[1] | 32) == 'd')
 	twod_wanted = (t[2] | 32) == 'a' || (t[3] | 32) == 'a' ? TWOD_ASYNC : TWOD_ON;
       else if (word_is (t, "log") || ((t[0] | 32) == 'l' && (t[1] | 32) == 'o' && (t[2] | 32) == 'g' && t[3] == '='))
@@ -1071,6 +1108,8 @@ init (const char *tail, void *pw)
       if (no_irq) b = put_str (b, end, " NoIRQ");
       if (no_risc3d) b = put_str (b, end, " NoRISC3D");
       if (pi4_low_mem) b = put_str (b, end, " LowMem");
+      if (pi4_free_only) b = put_str (b, end, " FreeOnly");
+      if (early) b = put_str (b, end, " Early");
       b = put_str (b, end, " Size ");
       b = put_dec (b, end, pi4_area_mb);
       b = put_str (b, end, " MB; ");
@@ -1101,6 +1140,7 @@ init (const char *tail, void *pw)
   if (!dev)
     return ERR (err_mem);
   dev->ver = V3D_GEN_42;
+  dev->stats.first_hang.q = dev->stats.last_hang.q = ~0u;	/* (0.35) none yet, before v3d_init too */
   if (v3d_hw_probe (dev))
     {
       plat_free (dev);
@@ -1108,8 +1148,47 @@ init (const char *tail, void *pw)
       return ERR (err_nogpu);
     }
   pi4_cache_init ();
+  /* (0.35) The GPU's memory (its 256 MB area, the page table and the
+     binner's reserve) and its interrupt are taken when it is first used
+     (a program opening it, or the desktop's 2D), not at load: RISC OS's
+     start-up isn't disturbed, and machines that never draw on the GPU
+     give nothing up. Early takes them at load, as before. */
+  if (early)
+    {
+      e = gpu_up ();
+      if (e)
+	goto fail;
+    }
+
+  if (no_risc3d)
+    step ("8 not registered with RISC3D (NoRISC3D)");
+  else
+    {
+      step ("8 RISC3D");
+      register_risc3d ();
+    }
+  twod_init (dev, pw);
+  if (twod_wanted != TWOD_OFF && !gpu_up ())
+    twod_set (twod_wanted);		/* (0.17) the desktop's copies (0.35: the GPU taken for them now) */
+  step ("ready");
+  return 0;
+
+fail:
+  log_failure (e);
+  mod_final (1);
+  return e;
+}
+
+/* (0.35) the GPU's memory and interrupt, on first use (see init) */
+static oserror *
+gpu_up (void)
+{
+  if (inited)
+    return 0;
+  if (!dev)
+    return ERR (err_nogpu);
   step ("5 memory");
-  e = pi4_memory (dev);
+  oserror *e = pi4_memory (dev);
   if (e)
     goto fail;
   step ("6 init");
@@ -1119,23 +1198,20 @@ init (const char *tail, void *pw)
       goto fail;
     }
   inited = 1;
-
   if (no_irq)
     {
       step ("7 interrupt not claimed (NoIRQ): waits poll the GPU");
       pi4_poll = dev;
-      goto risc3d;
+      step ("GPU ready");
+      return 0;
     }
   step ("7 interrupt");
   regs h = {{ 0, 0, 0, 0, 0, 0, 0, 0, 1, HAL_IRQClear }};	/* OS_Hardware 1 */
   e = swix_regs (OS_Hardware, &h);
+  if (!e && !h.r[0])
+    e = ERR (err_nogpu);		/* (0.24) no HAL_IRQClear: never call 0 */
   if (e)
-    goto fail;
-  if (!h.r[0])
-    {
-      e = ERR (err_nogpu);		/* (0.24) no HAL_IRQClear: never call 0 */
-      goto fail;
-    }
+    goto fail_irq;
   hal_irqclear = (void *) h.r[0];
   hal_sb = h.r[1];
   if (log_path[0])
@@ -1148,32 +1224,36 @@ init (const char *tail, void *pw)
       *b = 0;
       log_text (buf);
     }
-  regs c = {{ IRQ_DEVICE, (unsigned) irq_entry, (unsigned) pw }};
+  regs c = {{ IRQ_DEVICE, (unsigned) irq_entry, (unsigned) private_word }};
   e = swix_regs (OS_ClaimDeviceVector, &c);
   if (e)
-    goto fail;
+    goto fail_irq;
   vector_claimed = 1;
   e = hal (HAL_IRQEnable);
   if (e)
-    goto fail;
+    goto fail_irq;
+  step ("GPU ready");
+  return 0;
 
-risc3d:
-  if (no_risc3d)
-    step ("8 not registered with RISC3D (NoRISC3D)");
-  else
+fail_irq:
+  /* polled instead: the GPU still works, more slowly */
+  log_failure (e);
+  if (vector_claimed)
     {
-      step ("8 RISC3D");
-      register_risc3d ();
+      regs rel = {{ IRQ_DEVICE, (unsigned) irq_entry, (unsigned) private_word }};
+      swix_regs (OS_ReleaseDeviceVector, &rel);
+      vector_claimed = 0;
     }
-  twod_init (dev, pw);
-  if (twod_wanted != TWOD_OFF)
-    twod_set (twod_wanted);		/* (0.17) the desktop's copies */
-  step ("ready");
+  pi4_poll = dev;
+  step ("7 interrupt failed: waits poll the GPU");
   return 0;
 
 fail:
   log_failure (e);
-  mod_final (1);
+  pi4_memory_free ();
+  dev->pt = 0;				/* (nothing taken: v3d_service stays idle) */
+  dev->area = 0;
+  dev->area_pages = 0;
   return e;
 }
 
@@ -1276,8 +1356,9 @@ mod_command (int index, const char *tail, int argc)
 	  if (*tail < '0' || *tail > '9')
 	    return ERR (err_syntax);
 	  uint32_t mb = parse_dec (tail);
-	  if (mb > dev->area_pages / 256)
-	    mb = dev->area_pages / 256;
+	  uint32_t most = inited ? dev->area_pages / 256 : pi4_area_mb;
+	  if (mb > most)
+	    mb = most;
 	  dev->pool_max = mb * 256;
 	  v3d_pool_trim (dev, dev->pool_max);
 	  return 0;
@@ -1382,7 +1463,8 @@ mod_command (int index, const char *tail, int argc)
 	  oserror *e = pi4_power_cycle ();
 	  if (e)
 	    return e;
-	  v3d_gpu_reset_now (dev);		/* the reset, gates, MMU and interrupts */
+	  if (inited)
+	    v3d_gpu_reset_now (dev);		/* the reset, gates, MMU and interrupts */
 	  write0 ("The V3D's power domain was turned off and on again.");
 	  newline ();
 	}
@@ -1456,6 +1538,15 @@ mod_command (int index, const char *tail, int argc)
       newline ();
     }
   write0 ("Buffer memory (KB):    ");
+  if (!inited)
+    {
+      /* (0.35) */
+      write0 ("none yet: taken when a program first uses the GPU (up to ");
+      write_dec (pi4_area_mb * 1024);
+      write0 (")");
+      newline ();
+      goto memory_done;
+    }
   write_dec (dev->area_pages * 4);
   if (dev->area_pages < pi4_area_mb * 256)	/* (0.30) */
     {
@@ -1518,6 +1609,9 @@ mod_command (int index, const char *tail, int argc)
   write_hex8 ((uint32_t) pt);
   write0 (pt >= 0x40000000u ? " (above 1 GB)" : " (below 1 GB)");
   newline ();
+  if (pi4_free_only)
+    line ("FreeOnly: runs passed over (in use): ", pi4_free_skips);	/* (0.35) */
+memory_done:;
   int n = 0;
   for (int i = 0; i < V3D_MAX_FILES; i++)
     n += dev->files[i].used && !v3d_internal_file (dev, i);

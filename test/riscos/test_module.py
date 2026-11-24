@@ -275,9 +275,11 @@ class Pi4(Machine):
                 lo = r[4] | (r[5] << 32) if ranged else 0
                 hi = r[6] | (r[7] << 32) if ranged else 0xFFFFFFFF
                 self.mem12.append((r[0], r[1], lo, hi))
+                if ranged and lo == 0:
+                    ranged = False                # (0.35) "anywhere below 4 GB", as a range
                 if ranged and self.honour_range:
                     check(lo >= GB and hi >= lo, "a range from 1 GB: &%X-&%X" % (lo, hi))
-                    start = (self.high_next + align - 1) // align * align
+                    start = (max(self.high_next, lo >> 12) + align - 1) // align * align
                     if (start + pages) > min(self.high_limit, (hi + 1) >> 12):
                         return self._fail(number, 0x1E7, "No contiguous memory in that range")
                     self.high_next = start + pages
@@ -286,6 +288,11 @@ class Pi4(Machine):
                 start = (self.phys_next + align - 1) // align * align
                 self.phys_next = start + pages
                 out(3, start)
+                return
+            if reason == 64:                     # (0.35) page -> 64-bit PA (page = PA >> 12 here)
+                check(r[0] & (1 << 8) and r[0] & (1 << 13) and r[2] == 1, "OS_Memory 64: a page number in, its PA out")
+                pa = self.word(r[1]) * 4096
+                self.uc.mem_write(r[1] + 12, struct.pack("<II", pa & 0xFFFFFFFF, pa >> 32))
                 return
             if reason == 65:
                 sm = getattr(self, "screen_map", None)   # (0.31) the screen's logical address
@@ -419,6 +426,16 @@ class Pi4(Machine):
             self.clamp_calls = getattr(self, "clamp_calls", []) + [tuple(new)]
             out(1, old[0]); out(2, old[1]); out(3, old[2])
             return
+        if reason == 25 and r[1] == 6:            # (0.35) PMP_GetPages on the free pool, by page
+            used = getattr(self, "used_pages", set())
+            self.free_asks = getattr(self, "free_asks", 0) + r[3]
+            for i in range(r[3]):
+                e = r[2] + 16 * i
+                page = self.word(e + 4)
+                if page not in used:
+                    self.uc.mem_write(e, struct.pack("<I", page))       # a PMP index: in the pool
+                    self.uc.mem_write(e + 12, struct.pack("<I", 1))
+            return
         if reason == 2 and r[1] == 2:             # (0.17) the screen's area
             out(4, self.screen_da_flags)
             return
@@ -489,10 +506,15 @@ class Pi4(Machine):
                 return self._fail(number, 0x1E6, "OS_DynamicArea %d" % reason)
 
 
-def initialise(mod, tail):
+def initialise(mod, tail, early=True):
     """RISC OS passes the command tail in r10 (emu.py's initialise is for
-    CMunge modules, which take it from r0)"""
+    CMunge modules, which take it from r0). (0.35) Early unless asked
+    not: the tests before 0.35 look at the GPU's memory and interrupt
+    straight after loading; test_035_first_use tests the default. An
+    empty tail stays empty (V3DRender$Options)."""
     m = mod.m
+    if early and tail:
+        tail += " Early"
     t = SCRATCH + 0x1000
     m.uc.mem_write(t, tail.encode() + b"\0")
     keep = {7: 0x7007, 8: 0x8008, 9: 0x9009, 11: 0xB00B}
@@ -532,7 +554,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 34 and out[8] != 0, "version 0.34, statistics in r8")
+    check(out[0] == 35 and out[8] != 0, "version 0.35, statistics in r8")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
@@ -925,6 +947,8 @@ def main():
             m3.vars = {"V3DRender$Size": var}
         mod3 = Module(m3, data, 0x20010000)
         err = initialise(mod3, tail)
+        if err is None:
+            mod3.swi(1, {0: 0})                   # (0.35) the area is made on first use
         pages = [a["pages"] for a in m3.areas.values() if a["name"] == "V3DRender buffers"]
         mod3.finalise()
         return err, pages[0] if pages else None
@@ -1377,6 +1401,82 @@ def test_031_present(data):
     check(err is None and not m.areas, "(0.31) finalised")
 
 
+def test_035_first_use(data):
+    """(0.35) The GPU's memory and interrupt are taken on first use, not at
+    load (Early: at load); FreeOnly takes only free pages"""
+    def bits(m):
+        names = [a["name"] for a in m.areas.values()]
+        return "V3DRender buffers" in names, "V3DRender page table" in names, m.vector is not None
+    m = Pi4()
+    mod = Module(m, data, 0x20010000)
+    check(initialise(mod, "NoWFI", early=False) is None, "(0.35) loads")
+    check(bits(m) == (False, False, False), "(0.35) nothing taken at load: %s" % (bits(m),))
+    steps = [v for n, v in getattr(m, "var_log", []) if n == "V3DRender$Step"]
+    check(steps == ["1 checks", "2 map", "3 power", "4 probe", "8 RISC3D", "ready"],
+          "(0.35) start-up stops at the probe: %s" % steps)
+    out, e = mod.swi(0, {})
+    check(e is None and out[4] == 256 << 20 and out[5] == 0, "(0.35) Info: 256 MB to be asked for, none used")
+    m.output = ""
+    mod.command("V3DRender")
+    check("none yet: taken when a program first uses the GPU (up to 262144)" in m.output
+          and "Page table" not in m.output and "Files open:            0" in m.output
+          and "hang" not in m.output and "refused" not in m.output,
+          "(0.35) *V3DRender says so:\n%s" % m.output[:600])
+    m.output = ""
+    mod.command("V3DReset")
+    check("nothing to reset" in m.output, "(0.35) *V3DReset before first use: %s" % m.output)
+    out, e = mod.swi(5, {0: 0, 1: 0x10000})
+    check(e is None and out[0] == 0, "(0.35) Debug 0 before first use: no PTE")
+    out, e = mod.swi(1, {0: 0})
+    check(e is None and bits(m) == (True, True, True), "(0.35) the first open takes them: %s" % (bits(m),))
+    steps = [v for n, v in getattr(m, "var_log", []) if n == "V3DRender$Step"]
+    check(steps[-4:] == ["5 memory", "6 init", "7 interrupt", "GPU ready"], "(0.35) steps then: %s" % steps)
+    f = out[0]
+    mod.swi(2, {0: f})
+    out, e = mod.swi(1, {0: 0})
+    check(e is None and len(m.areas) == 2, "(0.35) taken once")
+    mod.swi(2, {0: out[0]})
+    check(mod.finalise() is None and not m.areas and m.vector is None, "(0.35) finalised")
+
+    # desktop 2D turned on: the GPU taken for it
+    m = Pi4()
+    mod = Module(m, data, 0x20010000)
+    initialise(mod, "NoWFI", early=False)
+    mod.command("V3DRender", "2D on", 2)
+    check(bits(m) == (True, True, True), "(0.35) *V3DRender 2D on takes them: %s" % (bits(m),))
+    mod.command("V3DRender", "2D off", 2)
+    mod.finalise()
+
+    # never used: finalised with nothing to give back
+    m = Pi4()
+    mod = Module(m, data, 0x20010000)
+    initialise(mod, "NoWFI", early=False)
+    check(mod.finalise() is None and not m.areas and m.vector is None, "(0.35) never used: finalised")
+
+    # FreeOnly: pages in use above 1 GB are passed over
+    GBP = GB >> 12
+    for free_only in (False, True):
+        m = Pi4()
+        m.used_pages = set(range(GBP, GBP + 300))         # another module's pages
+        mod = Module(m, data, 0x20010000)
+        initialise(mod, "NoWFI" + (" FreeOnly" if free_only else ""), early=False)
+        out, e = mod.swi(1, {0: 0})
+        claimed = [pa >> 12 for a in m.areas.values() for pa in a["claimed"].values()]
+        hit = [p for p in claimed if p in m.used_pages]
+        if free_only:
+            check(e is None and claimed and not hit and getattr(m, "free_asks", 0) > 0,
+                  "(0.35) FreeOnly: no page in use claimed (%d claimed, %d in use)" % (len(claimed), len(hit)))
+            m.output = ""
+            mod.command("V3DRender")
+            check("FreeOnly: runs passed over (in use): " in m.output and "passed over (in use): 0\n" not in m.output,
+                  "(0.35) FreeOnly's count shown")
+        else:
+            check(e is None and hit and not getattr(m, "free_asks", 0),
+                  "(0.35) without FreeOnly the pages in use are asked for (%d), as before" % len(hit))
+        mod.swi(2, {0: out[0]})
+        mod.finalise()
+
+
 def test_domain_first(data):
     """(0.20) the firmware's V3D power domain is turned on before any V3D
     register is read: a CM4 aborted at start-up, most likely from the
@@ -1394,7 +1494,7 @@ def test_domain_first(data):
     check(err is None, "loads (%s)" % err)
     steps = [v for n, v in getattr(m, "var_log", []) if n == "V3DRender$Step"]
     check(steps == ["1 checks", "2 map", "3 power", "4 probe", "5 memory", "6 init", "7 interrupt",
-                    "8 RISC3D", "ready"], "(0.24) V3DRender$Step follows start-up: %s" % steps)
+                    "GPU ready", "8 RISC3D", "ready"], "(0.24) V3DRender$Step follows start-up: %s" % steps)
     if err is None:
         # (0.22) an MMU error's client is named (0.21 printed through an
         # unrelocated pointer table, and aborted in OS_Write0 on the Pi)
@@ -1472,12 +1572,12 @@ def test_027_log_and_options(data):
             "7 interrupt", "8 RISC3D", "ready"]
     check(err is None and [l for l in lines if l in want] == want,
           "(0.27) every step in the log: %s" % lines)
-    check(any(l.startswith("options: NoWFI Size 256 MB; 2048 MB of RAM") for l in lines),
+    check(any(l.startswith("options: NoWFI Early Size 256 MB; 2048 MB of RAM") for l in lines),
           "(0.27) the options and RAM in the log")
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.34: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.35: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])
@@ -1577,7 +1677,7 @@ def test_027_log_and_options(data):
     m = Pi4()
     mod = Module(m, data, 0x20010000)
     check(initialise(mod, "LowMem NoWFI") is None
-          and not [x for x in m.mem12 if x[0] & (1 << 9)],
+          and not [x for x in m.mem12 if x[0] & (1 << 9) and x[2] >= GB],
           "(0.27) LowMem: no OS_Memory 12 range above 1 GB")
     mod.finalise(0)
 
@@ -1599,6 +1699,7 @@ try:
     test_027_log_and_options(open(sys.argv[1], "rb").read())
     test_030_clamp(open(sys.argv[1], "rb").read())
     test_031_present(open(sys.argv[1], "rb").read())
+    test_035_first_use(open(sys.argv[1], "rb").read())
 except (EmuError, UcError) as e:
     failures += 1
     print("FAIL:", e)

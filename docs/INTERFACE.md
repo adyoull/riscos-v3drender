@@ -44,7 +44,8 @@ raised for those.
 
 `V3DRender_Info` r4 is the buffer area's size in bytes (load option
 `Size <MB>` or `V3DRender$Size`, 256 MB by default since 0.09); every BO
-must fit in it. r8 points to the statistics, `struct v3d_stats` in
+must fit in it. Since 0.35 the area is made when the GPU is first used:
+before that, r4 is the size that will be asked for and r5 (in use) is 0. r8 points to the statistics, `struct v3d_stats` in
 `core/v3d.h` (words, read only, added to at the end only), for tests.
 
 The structures for the RISC OS requests are in `include/drm/drm.h`.

@@ -1,8 +1,37 @@
 # Changelog
 
-## 0.35 (not released yet)
+## 0.35: the GPU's memory on first use; FreeOnly (24 November 2026)
 
-- The log's first-interrupt line printed "&&" before each status (0.34). Seen on the owner's Pi.
+Chris Hughes's 4 GB CM4 (0.34 log):
+- **The log:** start-up, the desktop, then Configure using the GPU 2.5 minutes later, with **no GPU interrupt** before then. So the errors he sees at start-up aren't V3DRender's interrupt.
+- **The suspects:** what V3DRender does at load, on a machine with most of its RAM above 1 GB:
+  - OS_Memory 12 runs above 1 GB, which RISC OS empties by moving other modules' pages;
+  - the 256 MB address-space reservation.
+- **The owner's choice:** take them only when needed ("default is 2"), and add free-pages-only claiming as well.
+
+- **First use (the default):**
+  - At load: checks, power, probe, RISC3D registration, as before.
+  - The buffer area, the page table, the binner's reserve and the interrupt (steps 5–7 of the log, then "GPU ready") are taken by `gpu_up`: on the first open (V3DRender_Open or RISC3D's reason 0), or when the desktop's 2D is turned on (`*V3DRender 2D`, RISC3D reason 5, `2D` option or `V3DRender$2D`).
+  - Before then:
+    - `*V3DRender` and reason 4 say "none yet: taken when a program first uses the GPU (up to N MB)";
+    - V3DRender_Info r4 is the size that will be asked for;
+    - `*V3DReset` has nothing to reset;
+    - Debug 0 gives no PTE;
+    - Service_PagesUnsafe/Safe are ignored.
+  - Once taken, they're kept until V3DRender is killed.
+  - If the interrupt can't be claimed at that point, V3DRender polls, as with NoIRQ, rather than failing the program.
+- **`Early`:** everything at load, as before.
+- **`FreeOnly`:** a run recommended by OS_Memory 12 is taken only if every page is in the free pool. The kernel's RecommendPage passes over only unavailable, required and reserved pages, so pages in use are recommended too, and claiming them makes RISC OS move them.
+  - How it checks: OS_DynamicArea 25 (PMP_GetPages) by physical page on area 6, the free pool. A page that isn't the pool's keeps PMP index -1.
+  - Otherwise the search starts again just past the page in use (its PA from OS_Memory 64), up to 512 times. Then any free page is taken (above 1 GB or not); for the page table, any free run below 4 GB.
+  - `*V3DRender` shows "FreeOnly: runs passed over (in use)".
+- **The page table's fallback** (no run above 1 GB) is now the same search from 0, below 4 GB as before.
+- **The log's first-interrupt line** printed "&&" before each status (0.34). Fixed.
+- **Tests:**
+  - Emulator 167766: test_035_first_use covers nothing at load, the steps, Info, the status, `*V3DReset`, Debug, the first open, 2D on, finalising unused, and FreeOnly against pages in use with and without the option.
+  - The earlier tests load with `Early`.
+  - Host 5271.
+- **Kit 38:** as kit 37, needing 0.35.
 
 ## 0.34: no SWIs in IRQ mode (Chris Hughes's CM4 boot) (24 November 2026)
 

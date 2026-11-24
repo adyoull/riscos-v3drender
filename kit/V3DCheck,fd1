@@ -18,6 +18,7 @@
 180 PROCcheck(v3d%=42,"the GPU is a V3D 4.2")
 190 SYS "V3DRender_Open",0 TO f%
 200 PROCsay("Opened file "+STR$f%)
+205 SYS "V3DRender_Info" TO ,,,,,used%:REM (0.35) the GPU's memory is taken on first use: count from here
 210 DIM a% 64
 220 REM GET_PARAM (&C0106444): CORE0_IDENT0 (4), HUB_IDENT1 (1), SUPPORTS_TFU (7), SUPPORTS_CSD (8)
 230 PROCcheck(FNparam(4)=&04443356,"CORE0_IDENT0 reads ""V3D"" (&04443356)")

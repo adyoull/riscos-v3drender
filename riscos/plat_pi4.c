@@ -503,16 +503,92 @@ pmp_pa (struct pmp *a, uint32_t page)
 
 int pi4_low_mem;			/* (0.27) LowMem: never ask for pages above 1 GB */
 
+int pi4_free_only;			/* (0.35) FreeOnly: only pages nothing is using */
+extern uint32_t pi4_free_skips;
+
+/* (0.35) OS_Memory 12 recommends the first run of pages that aren't
+   unavailable, required or reserved: pages another module is using are
+   recommended too, and claiming those makes RISC OS move them first
+   (Service_PagesUnsafe/Safe), which a module that doesn't expect it may
+   not survive (Chris Hughes's 4 GB CM4?). With FreeOnly, a run is taken
+   only if every page of it is in the free pool (OS_DynamicArea 25,
+   PMP_GetPages, by physical page, on the free pool's area 6: a page
+   that isn't the pool's comes back with PMP index -1); else the search
+   goes on past the first page in use. *bad = that page. */
+#define FREE_POOL_AREA 6
+
+static int
+run_free (uint32_t page, uint32_t n, uint32_t *bad)
+{
+  static int32_t e[64 * 4];
+  for (uint32_t i = 0; i < n; i += 64)
+    {
+      uint32_t k = n - i < 64 ? n - i : 64;
+      for (uint32_t j = 0; j < k; j++)
+	{
+	  e[j * 4] = -1;
+	  e[j * 4 + 1] = (int32_t) (page + i + j);
+	  e[j * 4 + 2] = -1;
+	  e[j * 4 + 3] = 0;
+	}
+      regs r = {{ 25, FREE_POOL_AREA, (unsigned) e, k }};
+      if (swix_regs (OS_DynamicArea, &r))
+	{
+	  *bad = page + i;
+	  return 0;
+	}
+      for (uint32_t j = 0; j < k; j++)
+	if (e[j * 4] == -1)
+	  {
+	    *bad = page + i + j;
+	    return 0;
+	  }
+    }
+  return 1;
+}
+
+/* a page's physical address (OS_Memory 64: 64-bit) */
+static uint64_t
+page_pa (uint32_t page)
+{
+  uint32_t b[5] = { page, 0, 0, 0, 0 };
+  regs r = {{ 64u | 1u << 8 | 1u << 13, (unsigned) b, 1 }};
+  if (swix_regs (OS_Memory, &r))
+    return 0;
+  return (uint64_t) b[4] << 32 | b[3];
+}
+
+/* a run of contiguous pages from physical address `from` up, recommended
+   by OS_Memory 12 (and, with FreeOnly, all free) */
+static uint32_t
+find_run (uint32_t pages, uint32_t align_log2, uint64_t from)
+{
+  for (int tries = 0; tries < 512; tries++)
+    {
+      regs r = {{ 12u | 1u << 9, pages << 12, align_log2, 0,
+		  (uint32_t) from, (uint32_t) (from >> 32), 0xFFFFFFFFu, 0 }};	/* below 4 GB, as before */
+      if (swix_regs (OS_Memory, &r))
+	return DA_RELEASE;
+      uint32_t bad;
+      if (!pi4_free_only || run_free (r.r[3], pages, &bad))
+	return r.r[3];
+      uint64_t pa = page_pa (bad);
+      if (!pa || pa + 4096 <= from)
+	return DA_RELEASE;
+      from = pa + 4096;
+      pi4_free_skips++;
+    }
+  return DA_RELEASE;
+}
+
+uint32_t pi4_free_skips;		/* (0.35) runs passed over for a page in use */
+
 static uint32_t
 high_run (uint32_t pages, uint32_t align_log2)
 {
   if (pi4_low_mem)
     return DA_RELEASE;
-  regs r = {{ 12u | 1u << 9, pages << 12, align_log2, 0,
-	      HIGH_FROM, 0, 0xFFFFFFFFu, 0 }};
-  if (swix_regs (OS_Memory, &r))
-    return DA_RELEASE;
-  return r.r[3];
+  return find_run (pages, align_log2, HIGH_FROM);
 }
 
 int
@@ -708,12 +784,9 @@ pi4_memory (struct v3d_dev *v3d)
   /* above 1 GB if there is room (0.12), else anywhere */
   uint32_t page = high_run (1024, 12);
   if (page == DA_RELEASE)
-    {
-      regs r = {{ 12, 4u << 20, 12 }};
-      if (swix_regs (OS_Memory, &r))
-	return ERR (err_pt);
-      page = r.r[3];
-    }
+    page = find_run (1024, 12, 0);	/* (0.35) anywhere (free only, with FreeOnly) */
+  if (page == DA_RELEASE)
+    return ERR (err_pt);
   e = pmp_claim_map (&pi4.pt, 0, 1024, page, PAGE_AP_PRIVILEGED);
   if (!e)
     e = pmp_claim_map (&pi4.pt, 1024, 1, DA_RELEASE, PAGE_AP_PRIVILEGED);

@@ -289,6 +289,8 @@ v3d_cancel_all (struct v3d_dev *v3d)
 void
 v3d_service (struct v3d_dev *v3d)
 {
+  if (!v3d->pt)
+    return;				/* (0.35) the GPU's memory not taken yet */
   unsigned s = plat_irq_off ();
   struct v3d_job *done = v3d->retired;
   v3d->retired = 0;
