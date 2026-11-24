@@ -41,7 +41,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 35		/* 0.35 */
+#define VERSION 36		/* 0.36 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -721,6 +721,12 @@ mod_service (regs *r)
   switch (r->r[1])
     {
     case 0x53:				/* Service_WimpCloseDown: r2 = task */
+      /* (0.36) r0 = 0: the task is ending (Wimp_CloseDown). Otherwise it
+	 is starting a program within itself (*Run from a task, or the
+	 Filer booting an application) and goes on afterwards: its GPU
+	 files stay */
+      if (r->r[0] != 0)
+	break;
       log_once (1u << 2, "first Service_WimpCloseDown");
       for (int f = 0; f < V3D_MAX_FILES; f++)
 	if (dev->files[f].used && dev->files[f].owner && dev->files[f].owner == r->r[2])

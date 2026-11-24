@@ -1111,6 +1111,9 @@ main (int argc, char **argv)
     }
   sys_info (&ver, &v3d, &hz);
   printf ("Clock with a file open: %u MHz\n", hz / 1000000);
+  /* (0.36) what the counters were when this run started: other
+     programs' interrupts and errors before it aren't this run's */
+  uint32_t empty0 = stats ()[ST_IRQS_EMPTY], mmu0 = stats ()[ST_MMU_ERRORS];
   struct drm_syncobj_create sc = { 0, 0 };
   ioctl_ (DRM_IOCTL_SYNCOBJ_CREATE, &sc);
   sync = sc.handle;
@@ -1188,7 +1191,7 @@ main (int argc, char **argv)
       printf ("\n7. Through RISC3D\n");
       test_risc3d ();
       uint32_t const *st = stats ();
-      check (st[ST_IRQS_EMPTY] == 0 && st[ST_MMU_ERRORS] == 0,
+      check (st[ST_IRQS_EMPTY] == empty0 && st[ST_MMU_ERRORS] == mmu0,
 	     "no stray interrupts and no MMU errors in all that");
     }
   else

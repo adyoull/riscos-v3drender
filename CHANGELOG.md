@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.36: Service_WimpCloseDown's r0; the kit's stray-interrupt check (24 November 2026)
+
+- **Service_WimpCloseDown:** V3DRender closed a task's GPU files whatever r0 said.
+  - r0 = 0 means the task is ending (Wimp_CloseDown). Otherwise the task is starting a program within itself (`*Run` from a task, `system()`, or the Filer booting an application such as !DigitalCD's SelectRes and BootTypes) and carries on afterwards.
+  - Now only r0 = 0 closes the files.
+  - Found reading !DigitalCD for Chris Hughes's CM4. It's not his crash: the Filer has no GPU files.
+- **Kit (V3DJob):** the closing "no stray interrupts and no MMU errors" check counted since V3DRender loaded, so it failed after any program's empty interrupts (the owner's browser left 73,363). It now counts only this run.
+- **Tests:** emulator 173605 (test_036_closedown; the emulator's Wimp_ReadSysInfo 5 can now give a task); host 5271.
+- **Kit 39.**
+
 ## 0.35: the GPU's memory on first use; FreeOnly (24 November 2026)
 
 Chris Hughes's 4 GB CM4 (0.34 log):

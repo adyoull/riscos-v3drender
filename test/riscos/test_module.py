@@ -347,8 +347,8 @@ class Pi4(Machine):
             self.time += 1
             out(0, self.time)
             return
-        if base == 0x400F2:                       # Wimp_ReadSysInfo 5: no task
-            out(0, 0)
+        if base == 0x400F2:                       # Wimp_ReadSysInfo 5: no task (or m.task)
+            out(0, getattr(self, "task", 0))
             return
         if base == 0x7A:                          # OS_Hardware
             if r[8] == 1:
@@ -554,7 +554,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 35 and out[8] != 0, "version 0.35, statistics in r8")
+    check(out[0] == 36 and out[8] != 0, "version 0.36, statistics in r8")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
@@ -1477,6 +1477,25 @@ def test_035_first_use(data):
         mod.finalise()
 
 
+def test_036_closedown(data):
+    """(0.36) Service_WimpCloseDown closes a task's files only when it
+    ends (r0 = 0), not when it starts a program within itself"""
+    m = Pi4()
+    m.task = 0x4A3B0001
+    mod = Module(m, data, 0x20010000)
+    check(initialise(mod, "NoWFI") is None, "(0.36) loads")
+    out, e = mod.swi(1, {0: 0})
+    check(e is None, "(0.36) a task's file")
+    files = lambda: mod.swi(0, {})[0][6]
+    m.call(mod.base + mod.service, {0: 1, 1: 0x53, 2: m.task, 12: m.pw})
+    check(files() == 1, "(0.36) the task starting a program within itself: its file stays")
+    m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: 0x99990002, 12: m.pw})
+    check(files() == 1, "(0.36) another task ending: its file stays")
+    m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: m.task, 12: m.pw})
+    check(files() == 0, "(0.36) the task ending: its file closed")
+    mod.finalise()
+
+
 def test_domain_first(data):
     """(0.20) the firmware's V3D power domain is turned on before any V3D
     register is read: a CM4 aborted at start-up, most likely from the
@@ -1577,7 +1596,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.35: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.36: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])
@@ -1700,6 +1719,7 @@ try:
     test_030_clamp(open(sys.argv[1], "rb").read())
     test_031_present(open(sys.argv[1], "rb").read())
     test_035_first_use(open(sys.argv[1], "rb").read())
+    test_036_closedown(open(sys.argv[1], "rb").read())
 except (EmuError, UcError) as e:
     failures += 1
     print("FAIL:", e)
