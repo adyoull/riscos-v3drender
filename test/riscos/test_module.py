@@ -153,7 +153,9 @@ class Pi4(Machine):
         uc = self.uc
         check(self.vector is not None, "the device vector is claimed")
         entry, r12 = self.vector
+        uc.reg_write(UC_ARM_REG_CPSR, 0x93)
         saved_svc_sp = uc.reg_read(UC_ARM_REG_SP)
+        uc.reg_write(UC_ARM_REG_LR, 0xDEADBEE0)        # (0.34) SVC's r14, as the interrupted code had it
         uc.reg_write(UC_ARM_REG_CPSR, 0x92)            # IRQ mode, IRQs off
         uc.reg_write(UC_ARM_REG_SP, IRQ_STACK + 0xFFF4)  # not 8-aligned on purpose
         uc.reg_write(UC_ARM_REG_LR, RETURN)
@@ -167,6 +169,8 @@ class Pi4(Machine):
         check(uc.reg_read(UC_ARM_REG_SP) == IRQ_STACK + 0xFFF4, "the IRQ stack is balanced")
         check(uc.reg_read(UC_ARM_REG_CPSR) & 0x1F == 0x12, "still in IRQ mode")
         uc.reg_write(UC_ARM_REG_CPSR, 0x93)
+        check(uc.reg_read(UC_ARM_REG_LR) == 0xDEADBEE0, "(0.34) SVC's r14 kept through the interrupt")
+        check(uc.reg_read(UC_ARM_REG_SP) == saved_svc_sp, "(0.34) SVC's stack balanced")
         uc.reg_write(UC_ARM_REG_SP, saved_svc_sp)
 
     # -- the OS
@@ -175,6 +179,8 @@ class Pi4(Machine):
         r = [uc.reg_read(x) for x in REGS[:13]]
         base = number & ~X_BIT
         out = lambda i, v: uc.reg_write(REGS[i], v & 0xFFFFFFFF)
+        # (0.34) a SWI in IRQ mode overwrites SVC's r14 and SPSR
+        check(uc.reg_read(UC_ARM_REG_CPSR) & 0x1F != 0x12, "(0.34) no SWI &%X in IRQ mode" % base)
         if base == 0x591C5 and not self.bcm:      # (0.13) not a Pi
             return self._fail(number, 0x1E6, "SWI &591C5 not known")
         if base == 0x591C5:                       # BCMSupport_SendTempPropertyBuffer
@@ -526,7 +532,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 33 and out[8] != 0, "version 0.33, statistics in r8")
+    check(out[0] == 34 and out[8] != 0, "version 0.34, statistics in r8")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
@@ -1471,7 +1477,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.33: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.34: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])
@@ -1480,6 +1486,8 @@ def test_027_log_and_options(data):
     run_callbacks(m)
     log = m.files["$.V3DLog"].decode("latin-1")
     check(log.count("first GPU interrupt") == 1, "(0.27) the first interrupt noted, once")
+    check(any("first GPU interrupt: core &" in l and ", hub &" in l for l in log.splitlines()),
+          "(0.34) with the GPU's status: %s" % [l for l in log.splitlines() if "interrupt" in l])
     # (0.33) later events, each logged the first time only
     mod.swi(1, {0: 0})
     mod.swi(1, {0: 0})

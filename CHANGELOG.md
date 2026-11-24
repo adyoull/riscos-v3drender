@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.34: no SWIs in IRQ mode (Chris Hughes's CM4 boot) (24 November 2026)
+
+Chris's 0.33 start-up log, two boots:
+- **With the interrupt claimed:** start-up went through "ready", the first Service_WimpCloseDown and the first mode change, then the machine stopped. No "first GPU interrupt" line was written.
+- **With NoIRQ:** it booted. Later a program opened the GPU through RISC3D, which made reasons 0, 1 and 4, and the module was finalised normally. So the fault needs V3DRender's interrupt.
+
+- **Cause found:** irq_c (the device-vector handler) runs in IRQ mode, and it made SWIs there:
+  - OS_AddCallBack, to note the first interrupt in the log (since 0.27);
+  - OS_ReadMonotonicTime, if `plat_time_ns` ever fell back to centiseconds.
+
+  A SWI from IRQ mode overwrites SVC mode's r14 and SPSR. If the interrupt stopped SVC code (as at boot, where most of the work is in SWIs), that code later returned through the wrong r14: "abort on instruction fetch at &0", "trap while in trap handler".
+
+  With the log turned on that explains the first boot exactly: the crash came before the callback could write its line. Before 0.27 the handler made no SWI on these paths, so the crash Chris had before then may have another cause. The next log will show.
+- **Fix:** `irq_entry` switches to SVC mode (interrupts still off), keeping SVC's r14 and SPSR on its stack, runs irq_c there, and puts them back before returning in IRQ mode. Any SWI on the interrupt path is now safe.
+- **More in the log:**
+  - The first GPU interrupt's line gives the GPU's core and hub status and whether a job was running, read in the handler before they're cleared.
+  - "First program opening the GPU" gives how many interrupts came before it, and how many had nothing to do. None are expected before a program.
+- **Tests:**
+  - The emulator now fails any SWI made in IRQ mode, and checks SVC's r14 and stack across every interrupt. 0.33 fails these: 2 failures, both on the logged first interrupt.
+  - Emulator 149295, host 5271.
+- **Kit 37:** as kit 36, needing 0.34.
+
 ## 0.33: the start-up log and diagnostic options at boot (23 November 2026)
 
 Chris Hughes's CM4 Ne.X.T: V3DRender works when turned on from Configure's RISC3D window, and turns off cleanly, but the machine still stops ("trap while in trap handler") when V3DRender loads at boot. No log from it yet.

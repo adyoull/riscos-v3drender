@@ -41,7 +41,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 33		/* 0.33 */
+#define VERSION 34		/* 0.34 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -77,9 +77,11 @@ static void *private_word;
 static char log_path[200];
 static int no_irq, no_risc3d;			/* (0.27) NoIRQ, NoRISC3D */
 static volatile int first_irq, first_irq_due;
+static volatile uint32_t first_core_sts, first_hub_sts, first_active;	/* (0.34) */
 static void log_text (const char *text);
 static char *put_str (char *b, char *end, const char *s);
 static char *put_dec (char *b, char *end, uint32_t v);
+static char *put_hex (char *b, char *end, uint32_t v);
 /* (0.33) after start-up, each kind of event is logged the first time it
    happens, so a machine that stops later in its boot (Chris Hughes's CM4)
    shows how far it got; never in page-moving service calls */
@@ -107,7 +109,15 @@ callback_c (void)
   if (first_irq_due)
     {
       first_irq_due = 0;
-      log_text ("first GPU interrupt");		/* (0.27) */
+      /* (0.27; 0.34 with what it was for) */
+      char buf[96], *b = buf, *end = buf + sizeof buf - 1;
+      b = put_str (b, end, "first GPU interrupt: core &");
+      b = put_hex (b, end, first_core_sts);
+      b = put_str (b, end, ", hub &");
+      b = put_hex (b, end, first_hub_sts);
+      b = put_str (b, end, first_active ? ", a job running" : ", no job running");
+      *b = 0;
+      log_text (buf);
     }
   if (dev && inited && !dev->no_page_ops)
     v3d_service (dev);
@@ -163,6 +173,14 @@ irq_c (void)
       /* (0.27) noted in the log, from a callback (no files in here) */
       first_irq = 1;
       first_irq_due = 1;
+      if (dev && inited)
+	{
+	  first_core_sts = v3d_rd (dev, V3D_BANK_CORE0, V3D_CTL_INT_STS);
+	  first_hub_sts = v3d_rd (dev, V3D_BANK_HUB, V3D_HUB_INT_STS);
+	  first_active = 0;
+	  for (int q = 0; q < V3D_HW_QUEUES; q++)
+	    first_active |= dev->active[q] != 0;
+	}
       regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
       if (!swix_regs (OS_AddCallBack, &r))
 	callback_pending = 1;
@@ -391,7 +409,17 @@ deregister_risc3d (void)
 static oserror *
 file_open (unsigned *handle)
 {
-  log_once (1u << 6, "first program opening the GPU");
+  if (!(logged_once & (1u << 6)) && dev)
+    {
+      /* (0.34) with how many interrupts came before it (none expected) */
+      char buf[96], *b = buf, *end = buf + sizeof buf - 1;
+      b = put_str (b, end, "first program opening the GPU; interrupts so far ");
+      b = put_dec (b, end, dev->stats.irqs);
+      b = put_str (b, end, ", with nothing to do ");
+      b = put_dec (b, end, dev->stats.irqs_empty);
+      *b = 0;
+      log_once (1u << 6, buf);
+    }
   v3d_service (dev);
   int f = v3d_open (dev, this_task ());
   if (f < 0)

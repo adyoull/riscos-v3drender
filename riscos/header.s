@@ -28,7 +28,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"V3DRender"
-help:	.asciz	"V3DRender\t0.33 (23 Nov 2026) Pi 4 GPU driver (V3D 4.2), after Linux's v3d"
+help:	.asciz	"V3DRender\t0.34 (24 Nov 2026) Pi 4 GPU driver (V3D 4.2), after Linux's v3d"
 swi_names:
 	.asciz	"V3DRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -99,11 +99,25 @@ service:
 @ the return is through lr (PRM: OS_ClaimDeviceVector).
 	.global	irq_entry
 irq_entry:
+	@ (0.34) irq_c runs in SVC mode (interrupts still off), with SVC's
+	@ r14 and SPSR kept: a SWI made in IRQ mode (OS_AddCallBack for the
+	@ log, OS_ReadMonotonicTime) overwrote them, and SVC code the
+	@ interrupt had stopped then returned through a wrong r14. Chris
+	@ Hughes's CM4: "abort on instruction fetch at &0" at boot.
 	stmfd	sp!, {r0-r5, r12, lr}
-	mov	r4, sp
+	mrs	r4, cpsr			@ IRQ mode, I set
+	bic	r5, r4, #0x1F
+	orr	r5, r5, #0x13
+	msr	cpsr_c, r5			@ SVC mode, I still set
+	mrs	r1, spsr
+	stmfd	sp!, {r1, lr}			@ SVC's SPSR and r14
+	mov	r5, sp
 	bic	sp, sp, #7			@ C wants an 8-byte aligned stack
 	bl	irq_c
-	mov	sp, r4
+	mov	sp, r5
+	ldmfd	sp!, {r1, lr}
+	msr	spsr_cxsf, r1
+	msr	cpsr_c, r4			@ back to IRQ mode
 	ldmfd	sp!, {r0-r5, r12, pc}
 
 @ (0.17) GraphicsV (vector 42): r0-r9 the call, r4 = reason | head << 16 |
