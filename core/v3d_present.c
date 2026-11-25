@@ -10,9 +10,18 @@
    way (the load's and the store's own formats and R/B swaps).
 
    A raster source is loaded from any pixel. A UIF source (Mesa's tiled
-   layout) can only be loaded from its start, so it is first untiled,
-   whole, into a raster staging buffer, and the rectangles are copied
-   from that.
+   layout) can only be loaded a whole tile at a time, addressed from its
+   start. (0.37) So a rectangle of it is drawn from the image's own tile
+   grid, straight to the screen: the store's address is moved so that
+   source tile (x, y) lands where the rectangle puts it, and the frame
+   ends at the rectangle's right and bottom edges, where the store stops.
+   Only the rectangle's tiles that start inside it can go that way: a
+   tile reaching left of or above the rectangle would be written there
+   too. Those edges (under 64 pixels deep) are untiled into a raster
+   staging buffer first and copied from there. A window drawn from
+   (0, 0) of its frame, the usual case, has no such edge: one pass.
+   (0.31-0.36 untiled the whole frame first, then copied: twice the
+   memory traffic.)
 
    Independent of the desktop's 2D (*V3DRender 2D): its own file for its
    lists, its own mapping of the screen and its staging buffer, closed
@@ -220,6 +229,7 @@ struct frame
   uint32_t src, dst;			/* GPU addresses of the frame's origin */
   uint64_t lg, sg;			/* the load's and the store's General words */
   uint32_t width, height;
+  uint32_t col0, row0;			/* (0.37) the first tile drawn */
   uint16_t bos[4];
   uint32_t nbos;
 };
@@ -231,19 +241,22 @@ frame_jobs (struct v3d_dev *v3d, int f, const struct frame *fr,
 {
   struct v3d_present *p = &v3d->present;
   uint32_t tx = (fr->width + TILE - 1) / TILE, ty = (fr->height + TILE - 1) / TILE;
-  uint32_t per = udiv ((SLOT_BYTES - HEAD_BYTES) / TILE_BYTES, tx);	/* tile rows a job */
+  if (fr->col0 >= tx || fr->row0 >= ty)
+    return -V3D_EINVAL;
+  uint32_t cols = tx - fr->col0;
+  uint32_t per = udiv ((SLOT_BYTES - HEAD_BYTES) / TILE_BYTES, cols);	/* tile rows a job */
   if (!per)
     return -V3D_E2BIG;
-  for (uint32_t row = 0; row < ty; row += per)
+  for (uint32_t row = fr->row0; row < ty; row += per)
     {
       uint32_t rows = ty - row < per ? ty - row : per;
-      uint32_t off, need = HEAD_BYTES + tx * rows * TILE_BYTES;
+      uint32_t off, need = HEAD_BYTES + cols * rows * TILE_BYTES;
       int ret = room (v3d, need, &off);
       if (ret)
 	return ret;
       uint32_t len = v3d_present_rcl (p->cl_cpu + off, need, p->cl_gpu + CL_BYTES - 64,
 				      fr->src, fr->lg, fr->dst, fr->sg,
-				      fr->width, fr->height, row, rows);
+				      fr->width, fr->height, fr->col0, row, rows);
       if (!len)
 	return -V3D_EINVAL;
       plat_barrier ();			/* the list in memory */
@@ -308,6 +321,96 @@ clip (const struct drm_riscos_present_rect *r, uint32_t sw, uint32_t sh,
   c->dx = (uint32_t) dx, c->dy = (uint32_t) dy, c->sx = (uint32_t) sx, c->sy = (uint32_t) sy;
   c->w = (uint32_t) w, c->h = (uint32_t) h;
   return 1;
+}
+
+/* (0.37) A 32bpp UIF source, rectangle by rectangle. Its inner part
+   (from the first whole tile across and down) is loaded from the image's
+   own tiles and stored straight to the screen; the edge strips left of
+   and above it are untiled into the staging buffer (only their tiles)
+   and copied from there. */
+static int
+present_uif (struct v3d_dev *v3d, int f, const struct drm_riscos_present *a,
+	     const struct v3d_screen *s, const struct drm_riscos_present_rect *r,
+	     uint32_t src_gpu, int bo, int cl_bo, int scr_bo, uint32_t scr,
+	     uint32_t dbpp, uint64_t sg, uint32_t swap)
+{
+  struct v3d_present *p = &v3d->present;
+  uint64_t ulg = G_FORMAT (FMT_RGBA8) | G_ALPHA_1
+    | G_MEMORY ((a->flags & DRM_RISCOS_PRESENT_SRC_UIF_XOR) ? MEM_UIF_XOR : MEM_UIF)
+    | G_STRIDE (a->uif_height_or_stride >> 3);
+  uint32_t sstride = a->width * 4u;
+  uint64_t slg = G_FORMAT (FMT_RGBA8) | G_STRIDE (sstride) | (swap ? G_SWAP : 0);
+  int stage_bo = 0, ret;
+  struct clipped c;
+  for (uint32_t i = 0; i < a->rect_count; i++)
+    {
+      if (!clip (&r[i], a->width, a->height, s, &c))
+	continue;
+      uint32_t ex = c.sx + c.w, ey = c.sy + c.h;
+      uint32_t ax = (c.sx + TILE - 1) & ~(TILE - 1), ay = (c.sy + TILE - 1) & ~(TILE - 1);
+      /* the inner part: tile (x, y) of the image to the screen at
+         (dx - sx + x, dy - sy + y); the base may lie before the screen,
+         but no pixel written does */
+      if (ax < ex && ay < ey)
+	{
+	  struct frame fr = {
+	    .src = src_gpu,
+	    .dst = scr + c.dy * s->stride + c.dx * dbpp - c.sy * s->stride - c.sx * dbpp,
+	    .lg = ulg | (swap ? G_SWAP : 0), .sg = sg, .width = ex, .height = ey,
+	    .col0 = ax / TILE, .row0 = ay / TILE,
+	    .bos = { (uint16_t) cl_bo, (uint16_t) scr_bo, (uint16_t) bo }, .nbos = 3,
+	  };
+	  ret = frame_jobs (v3d, f, &fr, a->in_sync, a->out_sync);
+	  if (ret)
+	    return ret;
+	  p->direct++;
+	}
+      /* the edges: the strip above (rows sy to ay, the whole width), and
+         the one to the left (columns sx to ax, below ay) */
+      struct { uint32_t x0, y0, x1, y1; } e[2] = {
+	{ c.sx, c.sy, ex, ay < ey ? ay : ey },
+	{ c.sx, ay, ax < ex ? ax : ex, ey },
+      };
+      for (int k = 0; k < 2; k++)
+	{
+	  if (e[k].x0 >= e[k].x1 || e[k].y0 >= e[k].y1)
+	    continue;
+	  if (!stage_bo)
+	    {
+	      ret = staging (v3d, sstride * a->height);
+	      if (ret)
+		return ret;
+	      stage_bo = v3d_lookup_bo (v3d, p->file, p->stage_handle);
+	    }
+	  /* its tiles untiled to the same place in the staging buffer */
+	  uint32_t tw = ((e[k].x1 + TILE - 1) & ~(TILE - 1)), th = ((e[k].y1 + TILE - 1) & ~(TILE - 1));
+	  struct frame un = {
+	    .src = src_gpu, .dst = p->stage_gpu, .lg = ulg,
+	    .sg = G_FORMAT (FMT_RGBA8) | G_STRIDE (sstride),
+	    .width = tw < a->width ? tw : a->width, .height = th < a->height ? th : a->height,
+	    .col0 = e[k].x0 / TILE, .row0 = e[k].y0 / TILE,
+	    .bos = { (uint16_t) cl_bo, (uint16_t) bo, (uint16_t) stage_bo }, .nbos = 3,
+	  };
+	  ret = frame_jobs (v3d, f, &un, a->in_sync, 0);
+	  if (ret)
+	    return ret;
+	  /* then copied, as from a raster source */
+	  uint32_t dx = c.dx + (e[k].x0 - c.sx), dy = c.dy + (e[k].y0 - c.sy);
+	  struct frame fr = {
+	    .src = p->stage_gpu + e[k].y0 * sstride + e[k].x0 * 4u,
+	    .dst = scr + dy * s->stride + dx * dbpp,
+	    .lg = slg, .sg = sg, .width = e[k].x1 - e[k].x0, .height = e[k].y1 - e[k].y0,
+	    .bos = { (uint16_t) cl_bo, (uint16_t) scr_bo, (uint16_t) stage_bo }, .nbos = 3,
+	  };
+	  ret = frame_jobs (v3d, f, &fr, a->in_sync, a->out_sync);
+	  if (ret)
+	    return ret;
+	  p->edges++;
+	}
+      p->rects++;
+    }
+  p->presents++;
+  return 0;
 }
 
 static int
@@ -418,9 +521,13 @@ present (struct v3d_dev *v3d, int f, struct drm_riscos_present *a)
   uint64_t sg = G_FORMAT (dfmt) | G_STRIDE (s.stride);
   uint32_t scr = p->scr_gpu + s.off;
   int src_bo = bo;
+  /* (0.37) a 32bpp UIF source: each rectangle straight from it */
+  if (uif && sbpp == 4)
+    return present_uif (v3d, f, a, &s, r, src_gpu, bo, cl_bo, scr_bo, scr, dbpp, sg, swap);
 
-  /* UIF, or RGB565 to swap: copied whole to the staging buffer as RGBA8
-     (alpha forced on the way in); the rectangles come from there */
+  /* UIF (16bpp), or RGB565 to swap: copied whole to the staging buffer
+     as RGBA8 (alpha forced on the way in); the rectangles come from
+     there */
   if (uif || (sfmt == FMT_BGR565 && swap))
     {
       ret = staging (v3d, a->width * 4u * a->height);

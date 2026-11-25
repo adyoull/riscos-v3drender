@@ -361,26 +361,27 @@ blit_tile (struct cl *c, const void *arg)
   put (c, 27, 1);			/* End of Tile Marker */
 }
 
-/* rows row0 .. row0+rows-1 of the frame's tiles (a big frame goes in
-   several jobs, each with the whole frame's header: a UIF image can only
-   be addressed from its start) */
+/* rows row0 .. row0+rows-1 of the frame's tiles, columns col0 to the
+   last (a big frame goes in several jobs, each with the whole frame's
+   header: a UIF image can only be addressed from its start; (0.37) a
+   rectangle of a UIF frame is its tiles from col0, row0 on) */
 uint32_t
 v3d_present_rcl (uint8_t *cl, uint32_t cap, uint32_t tile_list,
 		 uint32_t src, uint64_t load_g, uint32_t dst, uint64_t store_g,
-		 uint32_t width, uint32_t height, uint32_t row0, uint32_t rows)
+		 uint32_t width, uint32_t height, uint32_t col0, uint32_t row0, uint32_t rows)
 {
   struct cl c = { cl, cl + cap };
   uint32_t tx = (width + TILE - 1) / TILE, ty = (height + TILE - 1) / TILE;
   if (!width || !height || width > 0xFFFF || height > 0xFFFF || !rows
-      || row0 >= ty || rows > ty - row0
-      || 52u + (uint64_t) tx * rows * COPY_TILE + 1 > cap)
+      || col0 >= tx || row0 >= ty || rows > ty - row0
+      || 52u + (uint64_t) (tx - col0) * rows * COPY_TILE + 1 > cap)
     return 0;
   header (&c, width, height, tile_list, 0);
   uint32_t t[COPY_TILE / 4];
   struct blit_tile bt = { load_g, store_g, src, dst };
   template (t, COPY_TILE / 4, blit_tile, &bt);
   for (uint32_t row = row0; row < row0 + rows; row++)
-    for (uint32_t col = 0; col < tx; col++)
+    for (uint32_t col = col0; col < tx; col++)
       put_tile (&c, t, COPY_TILE / 4, col, row);
   return finish (&c, cl);
 }

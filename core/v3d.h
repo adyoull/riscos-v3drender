@@ -276,6 +276,8 @@ struct v3d_dev
     uint64_t scr_pa;
     uint32_t stage_handle, stage_gpu, stage_bytes;
     uint32_t presents, rects, jobs, probes, refused, clipped_away, untiled;
+    uint32_t direct, edges;		/* (0.37) UIF rectangles straight to the
+					   screen; their edges untiled first */
     uint32_t last_error;
   } present;
   /* (0.31) the screen PRESENT draws to, read afresh each call (the
@@ -364,7 +366,8 @@ void v3d_present_stop (struct v3d_dev *v3d);	/* waits, closes its file */
 void v3d_present_files_closed (struct v3d_dev *v3d);	/* (*V3DReset all) */
 uint32_t v3d_present_rcl (uint8_t *cl, uint32_t cap, uint32_t tile_list,
 			  uint32_t src, uint64_t load_g, uint32_t dst, uint64_t store_g,
-			  uint32_t width, uint32_t height, uint32_t row0, uint32_t rows);
+			  uint32_t width, uint32_t height, uint32_t col0, uint32_t row0,
+			  uint32_t rows);
 /* the internal files (2D's, PRESENT's): no program's */
 static inline int
 v3d_internal_file (const struct v3d_dev *v3d, int f)

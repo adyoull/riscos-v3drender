@@ -1797,7 +1797,9 @@ test_031_present (void)
     memcpy (sp, keep, 4);
     memcpy (pwant, pscr, sizeof pscr);
   }
-  /* a UIF source (100x70, padded to 72 rows), untiled first */
+  /* a UIF source (100x70, padded to 72 rows): (0.37) the first rectangle
+     (from 0, 0) straight to the screen, the second (from 33, 21: no
+     whole tile in it) its tiles untiled first */
   psc.kind = V3D_SCREEN_RGBA8, psc.rb_swap = 0, psc.stride = 2600, psc.off = 0;
   struct drm_riscos_present u = a;
   u.format = DRM_FORMAT_ABGR8888, u.flags = DRM_RISCOS_PRESENT_SRC_UIF;
@@ -1807,18 +1809,58 @@ test_031_present (void)
   pjobs = 0;
   pbad_list = 0;
   pdump = "out/cl2d/present-uif.bin";
-  uint32_t untiled = dev->present.untiled;
-  CHECK (present_ (f, &u) == 0 && pjobs == 3 && dev->present.untiled == untiled + 1 && dev->present.stage_handle);
+  uint32_t untiled = dev->present.untiled, direct = dev->present.direct, edges = dev->present.edges;
+  CHECK (present_ (f, &u) == 0 && pjobs == 3 && dev->present.untiled == untiled
+	 && dev->present.direct == direct + 1 && dev->present.edges == edges + 1
+	 && dev->present.stage_handle);
   {
     FILE *o = fopen ("out/cl2d/present", "a");
     if (o)
       {
-	fprintf (o, "uif %u %u %u %u\n", soff, dev->present.stage_gpu, 100, 70);
+	fprintf (o, "uif %u %u %u %u\n", soff, pscr_gpu + 40 * 2600 + 30 * 4, 100, 70);
 	fclose (o);
       }
   }
   want_rects (&u, sp, ur, 2);
   CHECK (scr_same ());
+  /* (0.37) a bigger UIF frame (300x200), the rectangles from anywhere in
+     it: inner parts straight across, edges above and left through the
+     staging buffer, one drawn above the screen's top left (the store's
+     base before the screen), on each kind of screen */
+  {
+    struct drm_riscos_present v = u;
+    v.width = 300, v.height = 200, v.uif_height_or_stride = 200;
+    struct drm_riscos_present_rect vr[6] = {
+      { 10, 20, 280, 170, 7, 9 },		/* inner, top and left edges */
+      { 0, 0, 100, 60, 70, 80 },		/* base before the screen */
+      { 500, 100, 128, 64, 64, 128 },		/* whole tiles: no edges */
+      { 350, 380, 40, 30, 100, 3 },		/* an edge only */
+      { 600, 420, 100, 100, 230, 150 },		/* over both corners */
+      { -30, 200, 100, 100, 0, 64 },		/* off the screen's left */
+    };
+    v.rects = (uintptr_t) vr, v.rect_count = 6;
+    static const struct { uint32_t fourcc, kind, swap, stride; } vc[] = {
+      { DRM_FORMAT_ABGR8888, V3D_SCREEN_RGBA8, 0, 2600 },
+      { DRM_FORMAT_ARGB8888, V3D_SCREEN_RGBA8, 0, 2560 },
+      { DRM_FORMAT_XBGR8888, V3D_SCREEN_565, 1, 1280 },
+      { DRM_FORMAT_ARGB8888, V3D_SCREEN_5551, 1, 1300 },
+    };
+    for (unsigned k = 0; k < sizeof vc / sizeof vc[0]; k++)
+      {
+	psc.kind = vc[k].kind, psc.rb_swap = vc[k].swap, psc.stride = vc[k].stride;
+	psc.off = k * 2048 + (k & 1) * 2;
+	v.format = vc[k].fourcc;
+	pbad_list = 0;
+	direct = dev->present.direct, edges = dev->present.edges;
+	untiled = dev->present.untiled;
+	CHECK (present_ (f, &v) == 0);
+	CHECK (dev->present.direct == direct + 5 && dev->present.edges == edges + 8
+	       && dev->present.untiled == untiled);
+	want_rects (&v, sp, vr, 6);
+	CHECK (scr_same ());
+      }
+    psc.kind = V3D_SCREEN_RGBA8, psc.rb_swap = 0, psc.stride = 2600, psc.off = 0;
+  }
   u.uif_height_or_stride = 70;			/* not whole blocks */
   CHECK (present_ (f, &u) == -V3D_EINVAL);
   u.uif_height_or_stride = 64;			/* shorter than the image */
@@ -1903,11 +1945,15 @@ test_031_present (void)
   /* the list split into bands: only the asked rows, and nothing past the room */
   {
     static uint8_t cl[8192];
-    uint32_t len = v3d_present_rcl (cl, sizeof cl, 0x1000, 0x2000, 0, 0x3000, 0, 640, 480, 2, 3);
+    uint32_t len = v3d_present_rcl (cl, sizeof cl, 0x1000, 0x2000, 0, 0x3000, 0, 640, 480, 0, 2, 3);
     CHECK (len == 52 + 10 * 3 * 32 + 1 && cl[52] == 124
 	   && (cl[53] | cl[54] << 8 | cl[55] << 16) == 2u << 12);
-    CHECK (v3d_present_rcl (cl, 52 + 10 * 3 * 32, 0x1000, 0x2000, 0, 0x3000, 0, 640, 480, 2, 3) == 0);
-    CHECK (v3d_present_rcl (cl, sizeof cl, 0x1000, 0x2000, 0, 0x3000, 0, 640, 480, 7, 2) == 0);
+    CHECK (v3d_present_rcl (cl, 52 + 10 * 3 * 32, 0x1000, 0x2000, 0, 0x3000, 0, 640, 480, 0, 2, 3) == 0);
+    CHECK (v3d_present_rcl (cl, sizeof cl, 0x1000, 0x2000, 0, 0x3000, 0, 640, 480, 0, 7, 2) == 0);
+    /* (0.37) from column 4: six tiles a row, the first at (4, 2) */
+    len = v3d_present_rcl (cl, sizeof cl, 0x1000, 0x2000, 0, 0x3000, 0, 640, 480, 4, 2, 3);
+    CHECK (len == 52 + 6 * 3 * 32 + 1 && (cl[53] | cl[54] << 8 | cl[55] << 16) == (4u | 2u << 12));
+    CHECK (v3d_present_rcl (cl, sizeof cl, 0x1000, 0x2000, 0, 0x3000, 0, 640, 480, 10, 2, 3) == 0);
   }
   /* a mode change: the new framestore mapped, the old let go */
   int sbo = dev->files[dev->present.file].handles[dev->present.scr_handle];

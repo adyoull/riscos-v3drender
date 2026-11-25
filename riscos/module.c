@@ -41,7 +41,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 36		/* 0.36 */
+#define VERSION 37		/* 0.37 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -1791,6 +1791,10 @@ memory_done:;
       write0 (" rectangles, ");
       write_dec (pr->jobs);
       write0 (" jobs, ");
+      write_dec (pr->direct);
+      write0 (" UIF straight, ");
+      write_dec (pr->edges);
+      write0 (" UIF edges, ");
       write_dec (pr->untiled);
       write0 (" UIF frames untiled); ");
       write_dec (pr->probes);

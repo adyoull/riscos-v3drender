@@ -145,10 +145,10 @@ for ln in open(os.path.join(d, "present")):
                 {"Memory Format": 0, "Input Image Format": 27, "R/B swap": 0, "Force alpha 1": 1,
                  "Height in UB or Stride": 1216},   # (0.32) the two swaps cancel, on the load
                 {"Memory Format": 0, "Output Image Format": 45, "R/B swap": 0, "Height in UB or Stride": 1280})
-    else:                # a UIF frame (padded to 72 rows: 9 blocks) untiled to the staging buffer
+    else:                # (0.37) a UIF frame (padded to 72 rows: 9 blocks) straight to the screen
         present("present-uif.bin", w, h, a, b,
                 {"Memory Format": 4, "Input Image Format": 27, "R/B swap": 0, "Force alpha 1": 1,
                  "Height in UB or Stride": 9},
-                {"Memory Format": 0, "Output Image Format": 27, "R/B swap": 0, "Height in UB or Stride": 400})
+                {"Memory Format": 0, "Output Image Format": 27, "R/B swap": 0, "Height in UB or Stride": 2600})
 print("cl2d: %s" % ("all ok" if not fails else "%d failed" % fails))
 sys.exit(1 if fails else 0)

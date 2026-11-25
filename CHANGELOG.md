@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.37: a UIF frame presented in one pass (25 November 2026)
+
+From MESA's figures (V3DRender 0.35, `presenttest`, 1600x1000 window): GPU present 149 fps against 176 for the CPU's plot, about 5 ms of GPU time a present.
+- **The cause:** a UIF source (Mesa's tiled layout) was untiled, whole, into the staging buffer, then copied from there to the screen. That's two full passes, each reading and writing the whole frame: about 25.6 MB at 1600x1000, which is close to what the Pi 4's memory gives.
+- **Now:** each rectangle of a 32bpp UIF source is drawn from the image's own tile grid straight to the screen.
+  - The store's address is moved so that source tile (x, y) lands where the rectangle puts it; the frame ends at the rectangle's right and bottom edges, where the store stops.
+  - Only tiles starting inside the rectangle go that way (a tile reaching left of or above it would be written there too). The edge strips above and left of the first whole tile (under 64 pixels deep) are untiled into the staging buffer, only their tiles, then copied as before.
+  - A window drawn from (0, 0) of its frame, the usual case, has no edge: one pass, half the memory traffic.
+  - The store's base can lie before the screen (a window above the screen's top or left); no pixel written does.
+  - A 16bpp UIF source still goes the old way.
+- **`v3d_present_rcl`** takes the first tile column as well as the first row.
+- **`*V3DRender`'s Presents line** also counts UIF rectangles straight to the screen and the edges untiled.
+- **Scaling in the present (MESA's ask):** not in this version. Sampling the source at another size needs a shader draw; V3DRender's lists are load/store only. See the reply in MESA/handoffs.
+- **Tests:** host 5285 (a 300x200 UIF frame, six rectangles from anywhere in it, onto 32bpp, 5:6:5 and 1:5:5:5 screens, pixel-exact; the store's base before the screen; lists from a column); cl2d checks the direct UIF list; emulator 173629.
+
 ## 0.36: Service_WimpCloseDown's r0; the kit's stray-interrupt check (24 November 2026)
 
 - **Service_WimpCloseDown:** V3DRender closed a task's GPU files whatever r0 said.

@@ -186,7 +186,7 @@ struct drm_riscos_present
   - `RGB565` (R in the top 5 bits).
 - **Source layout:**
   - Raster: `uif_height_or_stride` is bytes a row.
-  - UIF, with `SRC_UIF`, or `SRC_UIF_XOR` for the XOR form: `uif_height_or_stride` is the padded height in pixels (Mesa's slice `padded_height`, a multiple of 8). It is given to the GPU in UIF blocks (8 rows). The whole image is untiled into a raster staging buffer first, then the rectangles are copied from there.
+  - UIF, with `SRC_UIF`, or `SRC_UIF_XOR` for the XOR form: `uif_height_or_stride` is the padded height in pixels (Mesa's slice `padded_height`, a multiple of 8). It is given to the GPU in UIF blocks (8 rows). (0.37) A 32bpp UIF source is copied straight to the screen from its own tiles; only a rectangle's edges that don't start on a 64-pixel tile of the source (above and left of its first whole tile) are untiled into a raster staging buffer first. A rectangle from (0, 0) of the frame takes one pass. A 16bpp UIF source is untiled whole first, as before.
   - 32bpp UIF is checked against a model of the layout in the host test. 16bpp UIF (RGB565) follows the same rule, but no model checks it yet; the first Pi test will show whether it's right.
 - **Alpha:** always taken as 1. In 32bpp modes the top byte is written as FF.
 - **R/B order (0.32):** the swap is done when loading as RGBA8, as the GPU can't swap a 3-channel format (BGR565). An RGB565 source going to a screen in the other order is first copied to the staging buffer, as a UIF one is.
@@ -211,7 +211,7 @@ struct drm_riscos_present
   - `-EINVAL`: the screen, source, format, flags or a size isn't taken.
   - `-ENOENT`: no such BO.
   - `-ENOTTY`: not offered (an older V3DRender, or none). EGL falls back to its own copy.
-- **Statistics:** `*V3DRender` shows presents, rectangles, jobs, UIF frames untiled, checks and refusals.
+- **Statistics:** `*V3DRender` shows presents, rectangles, jobs, UIF rectangles straight to the screen, UIF edges untiled, UIF frames untiled, checks and refusals.
 
 ## Memory layout (0.13)
 
