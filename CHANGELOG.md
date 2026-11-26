@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **UnixLib 5.0.3.11** (released 26 November 2026) is what the kit is linked with now: `UNIXLIB_DIR` points at its `release/v5.0.3.11/`. Its library is the same code as rc10, which kit 40 was already linked with (all 903 members byte-identical), so kit 40 isn't rebuilt. V3DJob uses no threads and no `sysconf`, so the release's thread-local and processor-count changes don't touch it. The module doesn't use UnixLib.
+- **UnixLib 5.0.3.12** (26 November 2026: 5.0.3.11 with every `.data` section word-aligned) is what the kit links with now. Kit 40's V3DJob wasn't exposed: none of its data symbols is off a word boundary (`__riscosify_control_internal` at &3B314), and linked with 5.0.3.12 its image is byte-identical. So kit 40 stands.
 
 ## 0.38: scaled presents (26 November 2026)
 
