@@ -41,7 +41,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 37		/* 0.37 */
+#define VERSION 38		/* 0.38 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -1796,7 +1796,9 @@ memory_done:;
       write_dec (pr->edges);
       write0 (" UIF edges, ");
       write_dec (pr->untiled);
-      write0 (" UIF frames untiled); ");
+      write0 (" UIF frames untiled, ");
+      write_dec (pr->scaled);
+      write0 (" scaled); ");
       write_dec (pr->probes);
       write0 (" checks");
       newline ();

@@ -10,12 +10,16 @@
 
    SPDX-License-Identifier: GPL-2.0-or-later
    Copyright (c) 2026 Andrew Youll */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "v3d.h"
 #include "v3d_regs.h"
 #include "../../kit/src/tiling.h"
+#include "qpusim.h"
+#include "v3d_scale.h"
+#include "../../kit/src/scale_progs.h"
 
 /* ---- the simulated machine ---- */
 
@@ -36,6 +40,8 @@ static int l2t_pending, l2t_clobbers;
 
 /* (0.31) render lists carried out as they start (PRESENT's test) */
 static void (*present_exec) (uint32_t start, uint32_t end);
+/* (0.38) compute jobs likewise, by the QPU interpreter */
+static void (*csd_exec) (const uint32_t cfg[7]);
 
 uint32_t
 v3d_rd (struct v3d_dev *v3d, int bank, uint32_t off)
@@ -74,7 +80,16 @@ v3d_wr (struct v3d_dev *v3d, int bank, uint32_t off, uint32_t val)
   else if (bank == V3D_BANK_HUB && off == (uint32_t) V3D_TFU_ICFG (ver))
     start (V3D_TFU);
   else if (bank == V3D_BANK_CORE0 && off == (uint32_t) V3D_CSD_QUEUED_CFG0 (ver))
-    start (V3D_CSD);
+    {
+      start (V3D_CSD);
+      if (csd_exec)
+	{
+	  uint32_t cfg[7] = { val };
+	  for (int i = 1; i <= 6; i++)
+	    cfg[i] = regs[V3D_BANK_CORE0][(V3D_CSD_QUEUED_CFG0 (ver) + 4 * i) / 4];
+	  csd_exec (cfg);
+	}
+    }
   /* busy bits read back as done, so waits end at once */
   if (bank == V3D_BANK_HUB && off == V3D_MMUC_CONTROL)
     val &= ~V3D_MMUC_CONTROL_FLUSHING;
@@ -1972,6 +1987,478 @@ test_031_present (void)
   teardown ();
 }
 
+/* ---- (0.38) the scaled present: the compute program run by qpusim ---- */
+
+static struct qpusim_stats qst;
+static uint32_t csd_bad, csd_jobs;
+
+static void
+exec_csd (const uint32_t cfg[7])
+{
+  char why[160];
+  csd_jobs++;
+  if (qpusim_csd (cfg, gpu_ptr, &qst, why, sizeof why))
+    {
+      if (!csd_bad++)
+	{
+	  printf ("  scaling program: %s\n", why);
+	  uint8_t *u = gpu_ptr (cfg[6], 72);
+	  if (getenv ("QPUDEBUG") && u)
+	    for (int i = 0; i < 18; i++)
+	      printf ("    uniform %d: &%08X\n", i, u[4 * i] | u[4 * i + 1] << 8 | u[4 * i + 2] << 16 | (uint32_t) u[4 * i + 3] << 24);
+	  if (getenv ("QPUDEBUG"))
+	    printf ("    screen at &%08X, cfg %08X %08X %08X %08X %08X %08X %08X\n", pscr_gpu,
+		    cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6]);
+	}
+    }
+}
+
+static float
+as_float (uint32_t u)
+{
+  float f;
+  memcpy (&f, &u, 4);
+  return f;
+}
+
+/* the source's channels at texel (x, y), 0..1, as the format stores
+   them (before any swizzle) */
+static void
+src_texel (const uint8_t *sp, const struct drm_riscos_present *a, uint32_t x, uint32_t y, double c[3])
+{
+  int is565 = a->format == DRM_FORMAT_RGB565;
+  uint32_t o = qpusim_uif_offset (is565 ? 2 : 4, a->uif_height_or_stride, x, y,
+				  (a->flags & DRM_RISCOS_PRESENT_SRC_UIF_XOR) != 0);
+  if (is565)
+    {
+      /* widened to 8 bits by repeating the top bits (the Pi's texture
+	 unit, V3DJob 0.38) */
+      uint32_t v = sp[o] | sp[o + 1] << 8, r = v >> 11, g = (v >> 5) & 63, b = v & 31;
+      c[0] = (r << 3 | r >> 2) / 255.0, c[1] = (g << 2 | g >> 4) / 255.0, c[2] = (b << 3 | b >> 2) / 255.0;
+    }
+  else
+    {
+      int bgr = a->format == DRM_FORMAT_ARGB8888 || a->format == DRM_FORMAT_XRGB8888;
+      c[0] = sp[o + (bgr ? 2 : 0)] / 255.0, c[1] = sp[o + 1] / 255.0, c[2] = sp[o + (bgr ? 0 : 2)] / 255.0;
+    }
+}
+
+/* the screen's channels at a pixel: R, G, B and whether the alpha bits
+   are set */
+static void
+scr_channels (const uint8_t *m, int *v, int *alpha)
+{
+  uint32_t p = psc.kind == V3D_SCREEN_RGBA8 ? (uint32_t) (m[0] | m[1] << 8 | m[2] << 16 | (uint32_t) m[3] << 24)
+	       : (uint32_t) (m[0] | m[1] << 8);
+  int sw = psc.rb_swap != 0;
+  if (psc.kind == V3D_SCREEN_RGBA8)
+    {
+      v[0] = (int) (p >> (sw ? 16 : 0)) & 255, v[1] = (int) (p >> 8) & 255, v[2] = (int) (p >> (sw ? 0 : 16)) & 255;
+      *alpha = (p >> 24) == 255;
+    }
+  else if (psc.kind == V3D_SCREEN_565)
+    {
+      v[0] = (int) (p >> (sw ? 0 : 11)) & 31, v[1] = (int) (p >> 5) & 63, v[2] = (int) (p >> (sw ? 11 : 0)) & 31;
+      *alpha = 1;
+    }
+  else
+    {
+      v[0] = (int) (p >> (sw ? 10 : 0)) & 31, v[1] = (int) (p >> 5) & 31, v[2] = (int) (p >> (sw ? 0 : 10)) & 31;
+      *alpha = (p >> 15) & 1;
+    }
+}
+
+/* a scaled present checked pixel by pixel: inside the rectangles, each
+   channel as the source at the pixel's centre gives it (nearest: exactly;
+   bilinear: within one step of the screen's channel), the alpha bits
+   set; everywhere else, the screen as it was */
+static uint32_t
+scaled_wrong (const uint8_t *sp, const struct drm_riscos_present *a,
+	      const struct drm_riscos_present_rect *r, uint32_t n, const uint8_t *before)
+{
+  uint32_t dbpp = psc.kind == V3D_SCREEN_RGBA8 ? 4 : 2, wrong = 0;
+  static uint8_t covered[640 * 480];
+  memset (covered, 0, sizeof covered);
+  int lin = (a->flags & DRM_RISCOS_PRESENT_LINEAR) != 0;
+  double max[3] = { 255, 255, 255 };
+  if (psc.kind == V3D_SCREEN_565)
+    max[0] = max[2] = 31, max[1] = 63;
+  else if (psc.kind == V3D_SCREEN_5551)
+    max[0] = max[1] = max[2] = 31;
+  float inv_w = as_float (v3d_recip_f32 (a->scaled_width)), inv_h = as_float (v3d_recip_f32 (a->scaled_height));
+  for (uint32_t k = 0; k < n; k++)
+    for (int32_t y = 0; y < r[k].height; y++)
+      for (int32_t x = 0; x < r[k].width; x++)
+	{
+	  int64_t dx = (int64_t) r[k].dst_x + x, dy = (int64_t) r[k].dst_y + y;
+	  int64_t u = (int64_t) r[k].src_x + x, v = (int64_t) r[k].src_y + y;
+	  if (dx < 0 || dy < 0 || dx >= psc.width || dy >= psc.height
+	      || u < 0 || v < 0 || u >= a->scaled_width || v >= a->scaled_height)
+	    continue;
+	  covered[dy * 640 + dx] = 1;
+	  /* the centre, as the program works it out (in 32-bit floats) */
+	  float s = ((float) u + 0.5f) * inv_w, t = ((float) v + 0.5f) * inv_h;
+	  double c[3] = { 0, 0, 0 }, alt[3][3] = { { -9 }, { -9 }, { -9 } }, spread[3] = { 0, 0, 0 };
+	  if (!lin)
+	    {
+	      /* the texel under the centre; where the centre falls on a
+		 texel's edge (to within a float's rounding), either side */
+	      double fu = (double) s * a->width, fv = (double) t * a->height;
+	      int tx = (int) floor (fu), ty = (int) floor (fv), ax = tx, ay = ty;
+	      if (fabs (fu - floor (fu + 0.5)) < 1e-4)
+		ax = (int) floor (fu + 0.5) - (tx == (int) floor (fu + 0.5));
+	      if (fabs (fv - floor (fv + 0.5)) < 1e-4)
+		ay = (int) floor (fv + 0.5) - (ty == (int) floor (fv + 0.5));
+	      tx = tx < 0 ? 0 : tx >= (int) a->width ? (int) a->width - 1 : tx;
+	      ty = ty < 0 ? 0 : ty >= (int) a->height ? (int) a->height - 1 : ty;
+	      ax = ax < 0 ? 0 : ax >= (int) a->width ? (int) a->width - 1 : ax;
+	      ay = ay < 0 ? 0 : ay >= (int) a->height ? (int) a->height - 1 : ay;
+	      src_texel (sp, a, (uint32_t) tx, (uint32_t) ty, c);
+	      if (ax != tx)
+		src_texel (sp, a, (uint32_t) ax, (uint32_t) ty, alt[0]);
+	      if (ay != ty)
+		src_texel (sp, a, (uint32_t) tx, (uint32_t) ay, alt[1]);
+	      if (ax != tx && ay != ty)
+		src_texel (sp, a, (uint32_t) ax, (uint32_t) ay, alt[2]);
+	    }
+	  else
+	    {
+	      double fu = (double) s * a->width - 0.5, fv = (double) t * a->height - 0.5;
+	      int x0 = (int) floor (fu), y0 = (int) floor (fv);
+	      double fx = fu - x0, fy = fv - y0;
+	      double lo[3] = { 9, 9, 9 }, hi[3] = { -9, -9, -9 };
+	      for (int j = 0; j < 2; j++)
+		for (int i = 0; i < 2; i++)
+		  {
+		    int xx = x0 + i, yy = y0 + j;
+		    xx = xx < 0 ? 0 : xx >= (int) a->width ? (int) a->width - 1 : xx;
+		    yy = yy < 0 ? 0 : yy >= (int) a->height ? (int) a->height - 1 : yy;
+		    double q[3], wt = (i ? fx : 1 - fx) * (j ? fy : 1 - fy);
+		    src_texel (sp, a, (uint32_t) xx, (uint32_t) yy, q);
+		    for (int ch = 0; ch < 3; ch++)
+		      {
+			c[ch] += q[ch] * wt;
+			lo[ch] = q[ch] < lo[ch] ? q[ch] : lo[ch];
+			hi[ch] = q[ch] > hi[ch] ? q[ch] : hi[ch];
+		      }
+		  }
+	      for (int ch = 0; ch < 3; ch++)
+		spread[ch] = hi[ch] - lo[ch];
+	    }
+	  int got[3], alpha;
+	  scr_channels (pscr + psc.off + (uint32_t) dy * psc.stride + (uint32_t) dx * dbpp, got, &alpha);
+	  /* bilinear: within a step and 1/64 of the four texels' spread
+	     (the filter's weights are fixed point: the Pi's were up to 3.3
+	     off where the texels differ by nearly all of 255) */
+	  int bad = !alpha;
+	  for (int ch = 0; ch < 3; ch++)
+	    {
+	      double want = c[ch] * max[ch], tol = 1.0 + spread[ch] * max[ch] / 64.0;
+	      if (lin ? (fabs (got[ch] - want) > tol) : got[ch] != (int) floor (want + 0.5))
+		bad = 1;
+	    }
+	  for (int q = 0; q < 3 && bad && alpha; q++)
+	    if (alt[q][0] >= 0)
+	      {
+		int ok = 1;
+		for (int ch = 0; ch < 3; ch++)
+		  ok &= got[ch] == (int) floor (alt[q][ch] * max[ch] + 0.5);
+		bad = !ok;
+	      }
+	  if (bad && !wrong++)
+	    printf ("  pixel (%d, %d) of rectangle %u: %d %d %d%s, want %.2f %.2f %.2f\n",
+		    (int) dx, (int) dy, k, got[0], got[1], got[2], alpha ? "" : " (no alpha)",
+		    c[0] * max[0], c[1] * max[1], c[2] * max[2]);
+	}
+  for (uint32_t y = 0; y < psc.height; y++)
+    for (uint32_t x = 0; x < psc.width; x++)
+      if (!covered[y * 640 + x])
+	{
+	  uint32_t o = psc.off + y * psc.stride + x * dbpp;
+	  if (memcmp (pscr + o, before + o, dbpp) && !wrong++)
+	    printf ("  pixel (%u, %u) outside the rectangles was written\n", x, y);
+	}
+  return wrong;
+}
+
+static void
+test_038_scale (void)
+{
+  setup (42);
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  int f = v3d_open (dev, 1);
+  /* 1/n as a float: as the host's, for every size */
+  {
+    uint32_t bad = 0;
+    for (uint32_t n = 1; n <= 65535; n++)
+      {
+	float want = 1.0f / (float) n;
+	uint32_t w;
+	memcpy (&w, &want, 4);
+	bad += v3d_recip_f32 (n) != w;
+      }
+    CHECK (!bad);
+  }
+  /* the interpreter's UIF addressing is the kit's (32bpp) */
+  {
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < 72; y++)
+      for (uint32_t x = 0; x < 100; x++)
+	bad += qpusim_uif_offset (4, 72, x, y, 0) != uif_pixel_offset (72, x, y, 0)
+	  || qpusim_uif_offset (4, 256, x, y, 1) != uif_pixel_offset (256, x, y, 1);
+    CHECK (!bad);
+  }
+  uint32_t soff;
+  uint32_t src = bo_new (f, 1024 * 1024, &soff);
+  uint8_t *sp = area + soff;
+  dev->present_screen = fake_screen;
+  psc = (struct v3d_screen) { 0x3E010000ull, sizeof pscr, 2600 * 480, 2600, 640, 480,
+			      V3D_SCREEN_RGBA8, 0, 0 };
+  psc_ret = 0;
+  auto_finish = 1;
+  /* map the screen with a present that draws nothing visible first */
+  struct drm_riscos_present_rect one[1] = { { 0, 0, 1, 1, 0, 0 } };
+  struct drm_riscos_present a = {
+    .handle = src, .format = DRM_FORMAT_ABGR8888, .flags = DRM_RISCOS_PRESENT_SRC_UIF,
+    .width = 300, .height = 200, .uif_height_or_stride = 200,
+    .rect_count = 1, .rects = (uintptr_t) one,
+  };
+  present_exec = 0;
+  CHECK (present_ (f, &a) == 0);
+  pscr_gpu = dev->present.scr_gpu;
+  pscr_bytes = sizeof pscr;
+  CHECK (dev->present.code_handle != 0);
+  present_exec = exec_present;
+  csd_exec = exec_csd;
+
+  static const struct
+  {
+    uint32_t fourcc, flags, w, h, ph, sw, sh, kind, swap, stride;
+    struct drm_riscos_present_rect r[3];
+    uint32_t nr;
+  } cases[] = {
+    /* 2x up, nearest, one rectangle over the screen's right and bottom */
+    { DRM_FORMAT_ABGR8888, 0, 300, 200, 200, 600, 400, V3D_SCREEN_RGBA8, 0, 2600,
+      { { 10, 20, 600, 400, 0, 0 } }, 1 },
+    /* the same, bilinear */
+    { DRM_FORMAT_ABGR8888, DRM_RISCOS_PRESENT_LINEAR, 300, 200, 200, 600, 400, V3D_SCREEN_RGBA8, 0, 2600,
+      { { 10, 20, 600, 400, 0, 0 } }, 1 },
+    /* down by 2, bilinear, ARGB onto a TRGB screen, over the screen's top left */
+    { DRM_FORMAT_ARGB8888, DRM_RISCOS_PRESENT_LINEAR, 300, 200, 200, 150, 100, V3D_SCREEN_RGBA8, 1, 2560,
+      { { -20, -10, 150, 100, 0, 0 } }, 1 },
+    /* RGB565 with padding (UB_PAD 1), 2.5x, nearest, onto 5:6:5 TRGB,
+       three rectangles (one under a "menu", one off the screen) */
+    { DRM_FORMAT_RGB565, 0, 256, 200, 208, 640, 500, V3D_SCREEN_565, 1, 1300,
+      { { 0, 0, 640, 100, 0, 0 }, { 0, 100, 200, 380, 0, 100 }, { 700, 0, 10, 10, 0, 0 } }, 3 },
+    /* the XOR form (Mesa's at 32 UIF blocks: 256 rows, here 250 used),
+       RGB565 and RGBA8, wider than a UIF column pair */
+    { DRM_FORMAT_RGB565, DRM_RISCOS_PRESENT_SRC_UIF_XOR, 200, 250, 256, 600, 375, V3D_SCREEN_565, 0, 1280,
+      { { 20, 30, 600, 375, 0, 0 } }, 1 },
+    { DRM_FORMAT_ABGR8888, DRM_RISCOS_PRESENT_SRC_UIF_XOR | DRM_RISCOS_PRESENT_LINEAR, 200, 250, 256, 500, 400,
+      V3D_SCREEN_RGBA8, 0, 2600, { { 100, 50, 500, 400, 0, 0 } }, 1 },
+    /* 1.5x bilinear onto 1:5:5:5, odd offsets in the scaled frame */
+    { DRM_FORMAT_XBGR8888, DRM_RISCOS_PRESENT_LINEAR, 300, 200, 200, 450, 300, V3D_SCREEN_5551, 0, 1280,
+      { { 33, 17, 101, 77, 13, 7 }, { 200, 300, 250, 300, 200, 150 } }, 2 },
+    /* 4x down, nearest, 32bpp TBGR */
+    { DRM_FORMAT_XRGB8888, 0, 300, 200, 200, 75, 50, V3D_SCREEN_RGBA8, 0, 2600,
+      { { 600, 450, 75, 50, 0, 0 } }, 1 },
+  };
+  static uint8_t before[sizeof pscr];
+  for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++)
+    {
+      int is565 = cases[k].fourcc == DRM_FORMAT_RGB565;
+      uint32_t cpp = is565 ? 2 : 4;
+      int xor = (cases[k].flags & DRM_RISCOS_PRESENT_SRC_UIF_XOR) != 0;
+      memset (sp, 0x5A, 1024 * 1024);
+      for (uint32_t y = 0; y < cases[k].h; y++)
+	for (uint32_t x = 0; x < cases[k].w; x++)
+	  {
+	    uint32_t o = qpusim_uif_offset (cpp, cases[k].ph, x, y, xor);
+	    uint8_t c[4] = { (uint8_t) (x * 7 + y * 3), (uint8_t) ((x * 5) ^ (y * 11)),
+			     (uint8_t) (x * y + 40), (uint8_t) (x + y) };
+	    if (is565)
+	      {
+		uint32_t v = (c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3;
+		sp[o] = (uint8_t) v, sp[o + 1] = (uint8_t) (v >> 8);
+	      }
+	    else
+	      memcpy (sp + o, c, 4);
+	  }
+      psc.kind = cases[k].kind, psc.rb_swap = cases[k].swap, psc.stride = cases[k].stride;
+      psc.off = k * 1024 + (cases[k].kind != V3D_SCREEN_RGBA8 ? (k & 1) * 2 : 0);
+      for (uint32_t i = 0; i < sizeof pscr; i++)
+	pscr[i] = (uint8_t) (i * 5 + k);
+      memcpy (before, pscr, sizeof pscr);
+      struct drm_riscos_present b = a;
+      b.format = cases[k].fourcc;
+      b.flags = (xor ? DRM_RISCOS_PRESENT_SRC_UIF_XOR : DRM_RISCOS_PRESENT_SRC_UIF)
+	| DRM_RISCOS_PRESENT_SCALE | (cases[k].flags & DRM_RISCOS_PRESENT_LINEAR);
+      b.width = cases[k].w, b.height = cases[k].h, b.uif_height_or_stride = cases[k].ph;
+      b.scaled_width = cases[k].sw, b.scaled_height = cases[k].sh;
+      b.rects = (uintptr_t) cases[k].r, b.rect_count = cases[k].nr;
+      uint32_t out = syncobj (f, 0);
+      b.out_sync = out;
+      csd_bad = 0;
+      uint32_t jobs = csd_jobs, scaled = dev->present.scaled, renders = pjobs;
+      CHECK (present_ (f, &b) == 0);
+      CHECK (!csd_bad && csd_jobs > jobs && pjobs == renders && dev->present.scaled == scaled + 1);
+      CHECK (syncobj_done (f, out));
+      CHECK (scaled_wrong (sp, &b, cases[k].r, cases[k].nr, before) == 0);
+    }
+  printf ("  scaled: %u compute jobs, %u threads, %u instructions, %u lookups, %u writes\n",
+	  csd_jobs, qst.threads, qst.instructions, qst.lookups, qst.writes);
+
+  /* V3DJob's timing variants (kit/src/scale_progs.h) that draw: each run
+     here as a compute job into the screen, checked as PRESENT's are */
+  {
+    static const struct { const uint64_t *prog; unsigned words; int rows, threads, across, nlook, nwrite;
+			  uint32_t wcfg; const char *name; } v[] = {
+      { scale_full4, sizeof scale_full4 / 8, 4, 1, 16, 4, 4, 0xFFFFFFFF, "full4" },
+      { scale_full16, sizeof scale_full16 / 8, 16, 1, 16, 4, 4, 0xFFFFFFFF, "full16" },
+      { scale_full32, sizeof scale_full32 / 8, 32, 1, 16, 4, 4, 0xFFFFFFFF, "full32" },
+      { scale_full16_lod, sizeof scale_full16_lod / 8, 16, 1, 16, 4, 4, 0xFFFFFFFF, "full16_lod" },
+      { scale4t_8, sizeof scale4t_8 / 8, 8, 4, 16, 2, 2, 0xFFFFFFFF, "4t_8" },
+      { scale4t_16, sizeof scale4t_16 / 8, 16, 4, 16, 2, 2, 0xFFFFFFFF, "4t_16" },
+      { scale4t_32, sizeof scale4t_32 / 8, 32, 4, 16, 2, 2, 0xFFFFFFFF, "4t_32" },
+      { scale_v4_full8, sizeof scale_v4_full8 / 8, 8, 1, 64, 4, 1, 0xFFFFFFFC, "v4_full8" },
+    };
+    uint32_t coff, uoff;
+    uint32_t code = bo_new (f, 32768, &coff), ub = bo_new (f, 8192, &uoff);
+    (void) code, (void) ub;
+    psc.kind = V3D_SCREEN_RGBA8, psc.rb_swap = 0, psc.stride = 2600, psc.off = 0;
+    struct drm_riscos_present b = a;
+    b.format = DRM_FORMAT_ABGR8888, b.flags = DRM_RISCOS_PRESENT_SRC_UIF;
+    b.width = 300, b.height = 200, b.uif_height_or_stride = 200;
+    b.scaled_width = 600, b.scaled_height = 400;
+    for (uint32_t y = 0; y < 200; y++)
+      for (uint32_t x = 0; x < 300; x++)
+	{
+	  uint8_t c[4] = { (uint8_t) (x * 7 + y * 3), (uint8_t) ((x * 5) ^ (y * 11)), (uint8_t) (x * y + 40), 255 };
+	  memcpy (sp + qpusim_uif_offset (4, 200, x, y, 0), c, 4);
+	}
+    struct drm_riscos_present_rect vr[1] = { { 0, 0, 600, 400, 0, 0 } };
+    struct v3d_scale_pack k;
+    v3d_scale_pack (0, 0, &k);
+    for (int lin = 0; lin < 2; lin++)
+      for (unsigned i = 0; i < sizeof v / sizeof v[0]; i++)
+	{
+	  memcpy (area + coff, v[i].prog, v[i].words * 8);
+	  v3d_scale_records (area + uoff, area + uoff + 64, soff, 300, 200, 200, 4, 0, 0, lin);
+	  uint32_t u[16 + 3 * 64];
+	  int groups = v[i].rows / (v[i].nwrite == 1 ? 1 : v[i].nlook);
+	  uint32_t nu = v3d_scale_uniforms_g (u, groups, v[i].nlook, v[i].nwrite, v[i].wcfg, 600, 400,
+					      0, 0, 600, 400, pscr_gpu, 2600, &k, uoff, uoff + 64);
+	  memcpy (area + uoff + 128, u, nu * 4);
+	  uint32_t cfg[7];
+	  v3d_scale_cfg_w (cfg, v[i].across, v[i].rows, v[i].threads, 600, 400, coff, uoff + 128);
+	  for (uint32_t q = 0; q < sizeof pscr; q++)
+	    pscr[q] = (uint8_t) (q * 3);
+	  static uint8_t keep[sizeof pscr];
+	  memcpy (keep, pscr, sizeof pscr);
+	  char why[160];
+	  int bad = qpusim_csd (cfg, gpu_ptr, &qst, why, sizeof why);
+	  if (bad)
+	    printf ("  variant %s: %s\n", v[i].name, why);
+	  b.flags = DRM_RISCOS_PRESENT_SRC_UIF | (lin ? DRM_RISCOS_PRESENT_LINEAR : 0);
+	  uint32_t wrong = bad ? 1 : scaled_wrong (sp, &b, vr, 1, keep);
+	  if (wrong)
+	    printf ("  variant %s (%s) wrong\n", v[i].name, lin ? "bilinear" : "nearest");
+	  CHECK (!wrong);
+	}
+  }
+
+  /* in order: the compute job after the program's frame (by the source
+     BO), the cache clean after it carrying out_sync */
+  {
+    auto_finish = 0;
+    struct drm_v3d_submit_cl k = { .rcl_start = 0x10, .rcl_end = 0x20,
+				   .bo_handles = (uintptr_t) &src, .bo_handle_count = 1 };
+    csd_exec = 0;
+    present_exec = 0;
+    CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &k) == 0);
+    uint32_t emitted = dev->emitted[V3D_RENDER];
+    struct drm_riscos_present b = a;
+    struct drm_riscos_present_rect br[1] = { { 0, 0, 64, 64, 0, 0 } };
+    b.rects = (uintptr_t) br;
+    b.flags |= DRM_RISCOS_PRESENT_SCALE;
+    b.scaled_width = 600, b.scaled_height = 400;
+    uint32_t out = syncobj (f, 0);
+    b.out_sync = out;
+    CHECK (present_ (f, &b) == 0);
+    struct v3d_job *j = dev->head[V3D_CSD];
+    CHECK (j && j->dep[V3D_RENDER] == emitted && !syncobj_done (f, out));
+    CHECK (dev->head[V3D_CACHE_CLEAN] && dev->head[V3D_CACHE_CLEAN]->dep[V3D_CSD] == j->seq);
+    auto_finish = 1;
+    while (!syncobj_done (f, out))
+      {
+	while (busy[V3D_RENDER])
+	  sim_finish (V3D_RENDER);
+	while (busy[V3D_CSD])
+	  sim_finish (V3D_CSD);
+	v3d_service (dev);
+      }
+    CHECK (!dev->head[V3D_CSD] && !dev->head[V3D_CACHE_CLEAN]);
+  }
+
+  /* refusals, and the checks that take it */
+  {
+    struct drm_riscos_present q = a;
+    q.rect_count = 0;
+    q.flags |= DRM_RISCOS_PRESENT_SCALE;
+    q.scaled_width = 640, q.scaled_height = 400;
+    CHECK (present_ (f, &q) == 0);			/* offered */
+    q.flags |= DRM_RISCOS_PRESENT_LINEAR;
+    CHECK (present_ (f, &q) == 0);
+    q.flags = DRM_RISCOS_PRESENT_SRC_UIF | DRM_RISCOS_PRESENT_LINEAR;
+    CHECK (present_ (f, &q) == -V3D_EINVAL);		/* LINEAR without SCALE */
+    q.flags = DRM_RISCOS_PRESENT_SCALE;			/* a raster source */
+    q.uif_height_or_stride = 1216;
+    CHECK (present_ (f, &q) == -V3D_EINVAL);
+    q = a, q.rect_count = 0, q.flags |= DRM_RISCOS_PRESENT_SCALE;
+    q.scaled_width = 0, q.scaled_height = 400;
+    CHECK (present_ (f, &q) == -V3D_EINVAL);
+    q.scaled_width = 0x10000;
+    CHECK (present_ (f, &q) == -V3D_EINVAL);
+    q.scaled_width = 640;
+    q.uif_height_or_stride = 200 + 16 * 8;		/* UB_PAD 16: too much */
+    CHECK (present_ (f, &q) == -V3D_EINVAL);
+    q.uif_height_or_stride = 200 + 15 * 8;
+    CHECK (present_ (f, &q) == 0);
+    q.flags = DRM_RISCOS_PRESENT_SRC_UIF_XOR | DRM_RISCOS_PRESENT_SCALE;
+    q.uif_height_or_stride = 208;			/* XOR, not at 32 blocks */
+    CHECK (present_ (f, &q) == -V3D_EINVAL);
+    q.uif_height_or_stride = 256;
+    CHECK (present_ (f, &q) == 0);
+    q = a, q.rect_count = 0, q.flags |= DRM_RISCOS_PRESENT_SCALE;
+    q.width = 4097, q.scaled_width = 640, q.scaled_height = 400;
+    CHECK (present_ (f, &q) == -V3D_EINVAL);
+    /* its own size, nearest: a plain present (render jobs, no compute) */
+    q = a, q.flags |= DRM_RISCOS_PRESENT_SCALE;
+    q.scaled_width = 300, q.scaled_height = 200;
+    present_exec = exec_present;
+    csd_exec = exec_csd;
+    uint32_t jobs = csd_jobs, renders = pjobs, scaled = dev->present.scaled;
+    CHECK (present_ (f, &q) == 0 && csd_jobs == jobs && pjobs > renders && dev->present.scaled == scaled);
+    /* the 0.31 struct (48 bytes): the scaled_ fields read as 0 */
+    q = a;
+    uint32_t old = _IOC (_IOC_WRITE, DRM_RISCOS_BASE, 0x04, 48);
+    renders = pjobs;
+    CHECK (v3d_ioctl (dev, f, old, &q) == 0);
+    while (!v3d_idle (dev))
+      {
+	plat_wait ();
+	v3d_service (dev);
+      }
+    CHECK (pjobs > renders && csd_jobs == jobs);
+  }
+  present_exec = 0;
+  csd_exec = 0;
+  v3d_close (dev, f);
+  CHECK (dev->present.file == -1);
+  auto_finish = 0;
+  teardown ();
+}
+
 int
 main (void)
 {
@@ -1989,6 +2476,7 @@ main (void)
   test_026_no_page_ops ();
   test_030_tables ();
   test_031_present ();
+  test_038_scale ();
   printf ("  present: %u presents, %u rectangles, %u jobs, %u refused\n", pres[0], pres[1], pres[2], pres[3]);
   printf ("%d checks, %d failed\n", checks, failures);
   return failures != 0;

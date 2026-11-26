@@ -19,6 +19,12 @@ unsigned sys_ioctl_swi (void);		/* (0.16) V3DRender_Ioctl's number */	/* V3DRend
 int sys_pa_width (void);		/* V3DRender_Debug 1; 0 if older */
 unsigned sys_ram_mb (void);		/* OS_Memory 8: the DRAM (0.12); 0 if unknown */
 int sys_reset (int all);		/* V3DRender_Reset (0.10: ends every job) */
+/* (0.38) the screen the VDU draws to: its address for the CPU, size,
+   bytes a row, Log2BPP, NColour and ModeFlags; an error if there's none
+   (the build machine) */
+struct sys_screen { uint8_t *base; unsigned width, height, stride, log2bpp, ncolour, flags; };
+const char *sys_screen (struct sys_screen *s);
+void sys_cursors (int on);		/* (0.38) the text cursor off (0) or back (1) */
 const char *sys_risc3d_info (const char **name, unsigned *flags, unsigned *ioctl_swi,
 			     const char **drm);
 const char *sys_risc3d_open (int *context, int *file);

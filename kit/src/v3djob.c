@@ -18,6 +18,7 @@
 
    SPDX-License-Identifier: GPL-2.0-or-later
    Copyright (c) 2026 Andrew Youll */
+#include <math.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -29,6 +30,8 @@
 #include "v3djob.h"
 #include "tiling.h"
 #include "csd_prog.h"
+#include "scale_progs.h"
+#include "v3d_scale.h"
 
 static int file, fails;
 static FILE *results;
@@ -1081,14 +1084,510 @@ replay_run (int change)
   check (r == 0 && w8 == 0 && !hung, what);
 }
 
+/* ---- Test 14 (0.38): scaled presents ("V3DJob scale") ----
+
+   A patch of the screen (its top left, up to 1600x1000) is saved, the
+   GPU presents scaled frames into it, each pixel is checked against the
+   source sampled at its centre (nearest: exactly, or either texel where
+   the centre is on an edge; bilinear: within 2 steps of 8 bits, 1 of 5
+   or 6), the time is taken, and the patch is put back. The desktop isn't
+   redrawn meanwhile: V3DJob runs alone. */
+
+struct scr_kind { int kind, swap; unsigned bpp; double max[3]; };	/* kind: 0 RGBA8, 1 565, 2 5551 */
+
+static int
+screen_kind (const struct sys_screen *s, struct scr_kind *k)
+{
+  unsigned rgb = (s->flags >> 14) & 1;
+  if (s->flags & 1)
+    return -1;
+  if (s->log2bpp == 5)
+    *k = (struct scr_kind) { 0, (int) rgb, 4, { 255, 255, 255 } };
+  else if (s->log2bpp == 4 && s->ncolour == 65535 && (s->flags & (1u << 7)))
+    *k = (struct scr_kind) { 1, !rgb, 2, { 31, 63, 31 } };
+  else if (s->log2bpp == 4 && s->ncolour == 65535)
+    *k = (struct scr_kind) { 2, (int) rgb, 2, { 31, 31, 31 } };
+  else
+    return -1;
+  return 0;
+}
+
+static void
+scr_get (const struct scr_kind *k, const uint8_t *m, int *v, int *alpha)
+{
+  uint32_t p = k->bpp == 4 ? (uint32_t) (m[0] | m[1] << 8 | m[2] << 16 | (uint32_t) m[3] << 24)
+	       : (uint32_t) (m[0] | m[1] << 8);
+  int sw = k->swap;
+  if (k->kind == 0)
+    v[0] = (int) (p >> (sw ? 16 : 0)) & 255, v[1] = (int) (p >> 8) & 255,
+      v[2] = (int) (p >> (sw ? 0 : 16)) & 255, *alpha = (p >> 24) == 255;
+  else if (k->kind == 1)
+    v[0] = (int) (p >> (sw ? 0 : 11)) & 31, v[1] = (int) (p >> 5) & 63,
+      v[2] = (int) (p >> (sw ? 11 : 0)) & 31, *alpha = 1;
+  else
+    v[0] = (int) (p >> (sw ? 10 : 0)) & 31, v[1] = (int) (p >> 5) & 31,
+      v[2] = (int) (p >> (sw ? 0 : 10)) & 31, *alpha = (p >> 15) & 1;
+}
+
+/* UIF addressing for 2-byte pixels too (Mesa's, as tiling.h's) */
+static uint32_t
+uif_off (uint32_t cpp, uint32_t ph, uint32_t x, uint32_t y, int xor)
+{
+  if (cpp == 4)
+    return uif_pixel_offset (ph, x, y, xor);
+  uint32_t mb_x = x >> 4, mb_y = y >> 3, px = x & 15, py = y & 7;
+  if (xor && (mb_x / 4) & 1)
+    mb_y ^= 0x10;
+  uint32_t mb_h = ((ph + 7) & ~7u) >> 3;
+  uint32_t mb_id = ((mb_x / 4) * ((mb_h - 1) * 4)) + mb_x + mb_y * 4;
+  return mb_id * 256 + (py >= 4) * 128 + (px >= 8) * 64 + (px & 7) * 2 + (py & 3) * 16;
+}
+
+struct src { struct bo b; uint32_t fourcc, w, h, ph; int xor; };
+
+static void
+src_fill (struct src *s)
+{
+  int is565 = s->fourcc == DRM_FORMAT_RGB565;
+  memset (s->b.cpu, 0x5A, s->b.size);
+  for (uint32_t y = 0; y < s->h; y++)
+    for (uint32_t x = 0; x < s->w; x++)
+      {
+	uint32_t o = uif_off (is565 ? 2 : 4, s->ph, x, y, s->xor);
+	uint8_t c[4] = { (uint8_t) (x * 7 + y * 3), (uint8_t) ((x * 5) ^ (y * 11)),
+			 (uint8_t) (x * y + 40), (uint8_t) (x + y) };
+	if (is565)
+	  {
+	    uint32_t v = (c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3;
+	    s->b.cpu[o] = (uint8_t) v, s->b.cpu[o + 1] = (uint8_t) (v >> 8);
+	  }
+	else
+	  memcpy (s->b.cpu + o, c, 4);
+      }
+}
+
+static void
+src_texel (const struct src *s, uint32_t x, uint32_t y, double c[3])
+{
+  int is565 = s->fourcc == DRM_FORMAT_RGB565;
+  const uint8_t *m = s->b.cpu + uif_off (is565 ? 2 : 4, s->ph, x, y, s->xor);
+  if (is565)
+    {
+      /* widened to 8 bits by repeating the top bits, as the texture unit
+	 does (3 reads as 24, not 25) */
+      uint32_t v = m[0] | m[1] << 8, r = v >> 11, g = (v >> 5) & 63, b = v & 31;
+      c[0] = (r << 3 | r >> 2) / 255.0, c[1] = (g << 2 | g >> 4) / 255.0, c[2] = (b << 3 | b >> 2) / 255.0;
+      return;
+    }
+  int bgr = s->fourcc == DRM_FORMAT_ARGB8888 || s->fourcc == DRM_FORMAT_XRGB8888;
+  c[0] = m[bgr ? 2 : 0] / 255.0, c[1] = m[1] / 255.0, c[2] = m[bgr ? 0 : 2] / 255.0;
+}
+
+static int
+clampi (int v, int n)
+{
+  return v < 0 ? 0 : v >= n ? n - 1 : v;
+}
+
+static int
+present_scaled (const struct src *s, uint32_t flags, uint32_t sw, uint32_t sh,
+		const struct drm_riscos_present_rect *r, uint32_t n, uint32_t out)
+{
+  struct drm_riscos_present p = {
+    .handle = s->b.handle, .format = s->fourcc,
+    .flags = (s->xor ? DRM_RISCOS_PRESENT_SRC_UIF_XOR : DRM_RISCOS_PRESENT_SRC_UIF) | flags,
+    .width = s->w, .height = s->h, .uif_height_or_stride = s->ph,
+    .rect_count = n, .rects = (uintptr_t) r, .out_sync = out,
+    .scaled_width = sw, .scaled_height = sh,
+  };
+  return ioctl_ (DRM_IOCTL_RISCOS_PRESENT, &p);
+}
+
+/* the rectangles' pixels against the source; 0 if all right (the first
+   wrong one described in first_wrong: nothing is printed while the
+   screen is being checked, or the text would land in the patch) */
+static char first_wrong[160];
+
+static unsigned
+scaled_check (const struct sys_screen *scr, const struct scr_kind *k, const struct src *s,
+	      int lin, uint32_t sw, uint32_t sh, const struct drm_riscos_present_rect *r, uint32_t n)
+{
+  unsigned wrong = 0;
+  float inv_w = 1.0f / (float) sw, inv_h = 1.0f / (float) sh;
+  for (uint32_t q = 0; q < n; q++)
+    for (int32_t y = 0; y < r[q].height; y++)
+      for (int32_t x = 0; x < r[q].width; x++)
+	{
+	  int dx = r[q].dst_x + x, dy = r[q].dst_y + y, u = r[q].src_x + x, v = r[q].src_y + y;
+	  if (dx < 0 || dy < 0 || dx >= (int) scr->width || dy >= (int) scr->height
+	      || u < 0 || v < 0 || u >= (int) sw || v >= (int) sh)
+	    continue;
+	  float fs = ((float) u + 0.5f) * inv_w, ft = ((float) v + 0.5f) * inv_h;
+	  double c[4][3], spread[3] = { 0, 0, 0 };
+	  int nc = 1;
+	  if (!lin)
+	    {
+	      double fu = (double) fs * s->w, fv = (double) ft * s->h;
+	      int tx = (int) floor (fu), ty = (int) floor (fv), xs[2] = { tx, tx }, ys[2] = { ty, ty };
+	      if (fabs (fu - floor (fu + 0.5)) < 1e-4)
+		xs[1] = (int) floor (fu + 0.5) - (tx == (int) floor (fu + 0.5));
+	      if (fabs (fv - floor (fv + 0.5)) < 1e-4)
+		ys[1] = (int) floor (fv + 0.5) - (ty == (int) floor (fv + 0.5));
+	      nc = 0;
+	      for (int j = 0; j < 2; j++)
+		for (int i = 0; i < 2; i++)
+		  if ((!i || xs[1] != xs[0]) && (!j || ys[1] != ys[0]))
+		    src_texel (s, (uint32_t) clampi (xs[i], (int) s->w),
+			       (uint32_t) clampi (ys[j], (int) s->h), c[nc++]);
+	    }
+	  else
+	    {
+	      double fu = (double) fs * s->w - 0.5, fv = (double) ft * s->h - 0.5;
+	      int x0 = (int) floor (fu), y0 = (int) floor (fv);
+	      double fx = fu - x0, fy = fv - y0;
+	      double lo[3] = { 9, 9, 9 }, hi[3] = { -9, -9, -9 };
+	      c[0][0] = c[0][1] = c[0][2] = 0;
+	      for (int j = 0; j < 2; j++)
+		for (int i = 0; i < 2; i++)
+		  {
+		    double t[3], wt = (i ? fx : 1 - fx) * (j ? fy : 1 - fy);
+		    src_texel (s, (uint32_t) clampi (x0 + i, (int) s->w), (uint32_t) clampi (y0 + j, (int) s->h), t);
+		    for (int ch = 0; ch < 3; ch++)
+		      {
+			c[0][ch] += t[ch] * wt;
+			lo[ch] = t[ch] < lo[ch] ? t[ch] : lo[ch];
+			hi[ch] = t[ch] > hi[ch] ? t[ch] : hi[ch];
+		      }
+		  }
+	      for (int ch = 0; ch < 3; ch++)
+		spread[ch] = hi[ch] - lo[ch];
+	    }
+	  int got[3], alpha, ok = 0;
+	  scr_get (k, scr->base + (unsigned) dy * scr->stride + (unsigned) dx * k->bpp, got, &alpha);
+	  for (int a = 0; a < nc && !ok; a++)
+	    {
+	      ok = alpha;
+	      for (int ch = 0; ch < 3; ch++)
+		{
+		  /* bilinear: a step, and 1/64 of the texels' spread (the
+		     filter's weights: the Pi's, up to 3.3 off where the
+		     four texels differ by nearly all of 255) */
+		  double want = c[a][ch] * k->max[ch], tol = 1.0 + spread[ch] * k->max[ch] / 64.0;
+		  if (lin ? fabs (got[ch] - want) > tol : got[ch] != (int) floor (want + 0.5))
+		    ok = 0;
+		}
+	    }
+	  if (!ok && !wrong++)
+	    snprintf (first_wrong, sizeof first_wrong, "    pixel (%d, %d): %d %d %d%s, want %.2f %.2f %.2f\n",
+		      dx, dy, got[0], got[1], got[2], alpha ? "" : " (no alpha)",
+		      c[0][0] * k->max[0], c[0][1] * k->max[1], c[0][2] * k->max[2]);
+	}
+  return wrong;
+}
+
+static void
+test_scale (void)
+{
+  struct sys_screen scr;
+  struct scr_kind k;
+  const char *e = sys_screen (&scr);
+  if (e || screen_kind (&scr, &k))
+    {
+      printf ("  (skipped: %s)\n", e ? e : "a screen mode PRESENT doesn't take");
+      return;
+    }
+  printf ("  screen %ux%u, %u bytes a pixel%s\n", scr.width, scr.height, k.bpp,
+	  k.kind == 1 ? " (5:6:5)" : k.kind == 2 ? " (1:5:5:5)" : "");
+  /* is it offered? */
+  struct src a = { .fourcc = DRM_FORMAT_ABGR8888, .w = 320, .h = 200, .ph = 200 };
+  if (bo_new (&a.b, 320 * 200 * 4))
+    return;
+  int r = present_scaled (&a, DRM_RISCOS_PRESENT_SCALE, 640, 400, 0, 0, 0);
+  check (r == 0, "scaled presents offered (a check with SCALE)");
+  if (r)
+    {
+      bo_free (&a.b);
+      return;
+    }
+  unsigned pw = scr.width < 1600 ? scr.width : 1600, ph = scr.height < 1000 ? scr.height : 1000;
+  uint8_t *saved = malloc ((size_t) ph * scr.stride);
+  if (!saved)
+    {
+      check (0, "memory to keep the screen's patch");
+      bo_free (&a.b);
+      return;
+    }
+  for (unsigned y = 0; y < ph; y++)
+    memcpy (saved + (size_t) y * scr.stride, scr.base + (size_t) y * scr.stride, pw * k.bpp);
+
+  struct src b = { .fourcc = DRM_FORMAT_RGB565, .w = 256, .h = 200, .ph = 208 };
+  struct src c = { .fourcc = DRM_FORMAT_ARGB8888, .w = 320, .h = 200, .ph = 200 };
+  struct src d = { .fourcc = DRM_FORMAT_RGB565, .w = 200, .h = 250, .ph = 256, .xor = 1 };
+  struct src x = { .fourcc = DRM_FORMAT_ABGR8888, .w = 200, .h = 250, .ph = 256, .xor = 1 };
+  if (bo_new (&b.b, 256 * 208 * 2) || bo_new (&c.b, 320 * 200 * 4)
+      || bo_new (&d.b, 256 * 256 * 2) || bo_new (&x.b, 224 * 256 * 4))
+    goto done;
+  src_fill (&a);
+  src_fill (&b);
+  src_fill (&c);
+  src_fill (&d);
+  src_fill (&x);
+  static const struct { int which; uint32_t flags, sw, sh, n; struct drm_riscos_present_rect r[2]; const char *what; } cases[] = {
+    { 0, 0, 640, 400, 1, { { 0, 0, 640, 400, 0, 0 } }, "320x200 to 640x400, nearest" },
+    { 0, DRM_RISCOS_PRESENT_LINEAR, 640, 400, 1, { { 0, 0, 640, 400, 0, 0 } }, "320x200 to 640x400, bilinear" },
+    { 2, DRM_RISCOS_PRESENT_LINEAR, 160, 100, 1, { { 20, 10, 160, 100, 0, 0 } }, "ARGB 320x200 to 160x100, bilinear" },
+    { 0, DRM_RISCOS_PRESENT_LINEAR, 480, 300, 2, { { 13, 17, 301, 177, 13, 7 }, { 400, 250, 80, 50, 400, 250 } },
+      "320x200 to 480x300, bilinear, two rectangles from inside the frame" },
+    { 1, 0, 640, 500, 2, { { 0, 0, 640, 100, 0, 0 }, { 0, 100, 200, 300, 0, 100 } },
+      "RGB565 (UIF, padded) 256x200 to 640x500, nearest" },
+    { 3, 0, 600, 375, 1, { { 20, 30, 600, 375, 0, 0 } }, "RGB565 (UIF with XOR) 200x250 to 600x375, nearest" },
+    { 4, DRM_RISCOS_PRESENT_LINEAR, 500, 400, 1, { { 100, 50, 500, 400, 0, 0 } },
+      "RGBA8 (UIF with XOR) 200x250 to 500x400, bilinear" },
+  };
+  for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++)
+    {
+      const struct src *srcs[5] = { &a, &b, &c, &d, &x }, *s = srcs[cases[i].which];
+      sys_cursors (0);			/* (the cursor's flashing would be "outside") */
+      for (unsigned y = 0; y < ph; y++)
+	memset (scr.base + (size_t) y * scr.stride, 0x33, pw * k.bpp);
+      unsigned t0 = now_cs ();
+      r = present_scaled (s, DRM_RISCOS_PRESENT_SCALE | cases[i].flags, cases[i].sw, cases[i].sh,
+			  cases[i].r, cases[i].n, sync);
+      int w8 = r == 0 ? wait_sync (200) : r;
+      unsigned took = now_cs () - t0;
+      unsigned wrong = scaled_check (&scr, &k, s, (cases[i].flags & DRM_RISCOS_PRESENT_LINEAR) != 0,
+				     cases[i].sw, cases[i].sh, cases[i].r, cases[i].n);
+      /* outside the rectangles, untouched (the patch's own colour) */
+      unsigned outside = 0, ox = 0, oy = 0;
+      for (unsigned y = 0; y < ph; y++)
+	for (unsigned x = 0; x < pw; x++)
+	  {
+	    int in = 0;
+	    for (unsigned q = 0; q < cases[i].n; q++)
+	      {
+		const struct drm_riscos_present_rect *rr = &cases[i].r[q];
+		int u = (int) x - rr->dst_x + rr->src_x, v = (int) y - rr->dst_y + rr->src_y;
+		in |= (int) x >= rr->dst_x && (int) x < rr->dst_x + rr->width && (int) y >= rr->dst_y
+		  && (int) y < rr->dst_y + rr->height && u >= 0 && v >= 0 && u < (int) cases[i].sw
+		  && v < (int) cases[i].sh;
+	      }
+	    if (!in)
+	      for (unsigned bb = 0; bb < k.bpp; bb++)
+		if (scr.base[(size_t) y * scr.stride + x * k.bpp + bb] != 0x33 && !outside++)
+		  ox = x, oy = y;
+	  }
+      sys_cursors (1);
+      char what[160];
+      snprintf (what, sizeof what, "%s: done in %u cs", cases[i].what, took);
+      check (r == 0 && w8 == 0 && took < 40, what);
+      if (wrong)
+	printf ("%s    %u pixels wrong\n", first_wrong, wrong);
+      check (!wrong, "  every pixel as the source gives it");
+      if (outside)
+	printf ("    %u bytes outside, the first at (%u, %u)\n", outside, ox, oy);
+      check (!outside, "  and nothing outside the rectangles");
+    }
+
+  /* the time: 800x500 to 1600x1000 (MESA's case), bilinear and nearest,
+     against the same frame presented unscaled at 1600x1000 */
+  if (pw >= 1600 && ph >= 1000 && k.bpp == 4)
+    {
+      struct src big = { .fourcc = DRM_FORMAT_ABGR8888, .w = 800, .h = 500, .ph = 504 };
+      struct src full = { .fourcc = DRM_FORMAT_ABGR8888, .w = 1600, .h = 1000, .ph = 1000 };
+      if (bo_new (&big.b, 800 * 504 * 4) == 0 && bo_new (&full.b, 1600 * 1000 * 4) == 0)
+	{
+	  src_fill (&big);
+	  struct drm_riscos_present_rect all = { 0, 0, 1600, 1000, 0, 0 };
+	  static const struct { uint32_t flags; const char *what; } t[] = {
+	    { DRM_RISCOS_PRESENT_SCALE | DRM_RISCOS_PRESENT_LINEAR, "800x500 to 1600x1000, bilinear" },
+	    { DRM_RISCOS_PRESENT_SCALE, "800x500 to 1600x1000, nearest" },
+	    { 0, "1600x1000 unscaled (0.37's one pass), for comparison" },
+	  };
+	  for (unsigned i = 0; i < 3; i++)
+	    {
+	      const struct src *s = t[i].flags ? &big : &full;
+	      unsigned frames = 100, t0 = now_cs (), ok = 1;
+	      for (unsigned f = 0; f < frames && ok; f++)
+		ok = present_scaled (s, t[i].flags, 1600, 1000, &all, 1, f == frames - 1 ? sync : 0) == 0;
+	      ok = ok && wait_sync (2000) == 0;
+	      unsigned cs = now_cs () - t0;
+	      char what[160];
+	      snprintf (what, sizeof what, "%s: 100 in %u cs (%u.%02u ms each)", t[i].what, cs, cs / 10, cs % 10 * 10);
+	      check (ok, what);
+	    }
+	}
+      bo_free (&big.b);
+      bo_free (&full.b);
+    }
+done:
+  for (unsigned y = 0; y < ph; y++)
+    memcpy (scr.base + (size_t) y * scr.stride, saved + (size_t) y * scr.stride, pw * k.bpp);
+  free (saved);
+  printf ("  (the screen's patch put back)\n");
+  bo_free (&a.b);
+  bo_free (&b.b);
+  bo_free (&c.b);
+  bo_free (&d.b);
+  bo_free (&x.b);
+}
+
+/* (0.38) Which QPUs run a compute job's workgroups: 100 x 63 of them
+   (as 1600x1000 at 16 rows a thread), each writing its thread's TIDX;
+   one thread a QPU, then four */
+static void
+test_qpu_spread (void)
+{
+  struct bo code, unif, dst;
+  if (bo_new (&code, 4096) || bo_new (&unif, 4096) || bo_new (&dst, 100 * 63 * 4 + 4096))
+    {
+      check (0, "buffers for the spread");
+      return;
+    }
+  memcpy (code.cpu, scale_tidx, sizeof scale_tidx);
+  uint32_t *u = (uint32_t *) unif.cpu;
+  u[0] = 100, u[1] = dst.gpu;
+  for (int t4 = 0; t4 < 2; t4++)
+    {
+      uint32_t *o = (uint32_t *) dst.cpu;
+      for (int i = 0; i < 100 * 63; i++)
+	o[i] = 0xFFFFFFFF;
+      uint32_t handles[3] = { code.handle, unif.handle, dst.handle };
+      struct drm_v3d_submit_csd c = {
+	.cfg = { 100u << 16, 63u << 16, 1u << 16, (1u << 8) | 16, 100 * 63 - 1,
+		 code.gpu | 4 | 2 | (t4 ? 1 : 0), unif.gpu },
+	.bo_handles = (uintptr_t) handles, .bo_handle_count = 3, .out_sync = sync,
+      };
+      unsigned t0 = now_cs ();
+      int r = ioctl_ (DRM_IOCTL_V3D_SUBMIT_CSD, &c);
+      int w8 = r == 0 ? wait_sync (200) : r;
+      unsigned cs = now_cs () - t0;
+      unsigned seen[256] = { 0 }, distinct = 0, missing = 0, maxv = 0;
+      for (int i = 0; i < 100 * 63; i++)
+	{
+	  if (o[i] == 0xFFFFFFFF)
+	    {
+	      missing++;
+	      continue;
+	    }
+	  if (o[i] > maxv)
+	    maxv = o[i];
+	  if (o[i] < 256 && !seen[o[i]]++)
+	    distinct++;
+	}
+      char what[200];
+      snprintf (what, sizeof what, "%s: 6300 workgroups in %u cs, on %u threads (TIDX up to %u), %u not run",
+		t4 ? "four threads a QPU" : "one thread a QPU", cs, distinct, maxv, missing);
+      check (r == 0 && w8 == 0 && !missing, what);
+      printf ("    workgroups a TIDX:");
+      for (unsigned v = 0; v <= maxv && v < 64; v++)
+	if (seen[v])
+	  printf (" %u:%u", v, seen[v]);
+      printf ("\n");
+    }
+  bo_free (&code);
+  bo_free (&unif);
+  bo_free (&dst);
+}
+
+/* (0.38) Where a scaled present's time goes: the scaling program, and
+   parts of it, run as compute jobs straight from here (not through
+   PRESENT) on 800x500 scaled to 1600x1000 into a buffer: one thread a
+   QPU at 4, 16 and 32 rows a thread; four threads a QPU at 8, 16 and 32;
+   without the lookups; and a program that does nothing. The full ones'
+   pixels are checked (every 7th). */
+static void
+test_scale_time (void)
+{
+  struct bo code, unif, dst;
+  struct src src = { .fourcc = DRM_FORMAT_ABGR8888, .w = 800, .h = 500, .ph = 504 };
+  if (bo_new (&code, 16384) || bo_new (&unif, 4096) || bo_new (&src.b, 800 * 504 * 4)
+      || bo_new (&dst, 1600 * 1000 * 4))
+    {
+      check (0, "buffers for the timings");
+      return;
+    }
+  src_fill (&src);
+  /* rows a thread, threads a QPU, pixels across a thread, lookups and
+     writes a group (with the writes' configuration), whether to check;
+     workgroups a supergroup (each a batch: 1, 4 or 12, which divide 6300) */
+  static const struct { const uint64_t *prog; unsigned words; int rows, threads, across, nlook, nwrite;
+			uint32_t wcfg; int check; unsigned wgs; const char *what; } v[] = {
+    { scale_full16, sizeof scale_full16 / 8, 16, 1, 16, 4, 4, ~0u, 1, 12, "12 workgroups a supergroup" },
+    { scale_full16, sizeof scale_full16 / 8, 16, 1, 16, 4, 4, ~0u, 1, 15, "15 workgroups a supergroup" },
+    { scale4t_16, sizeof scale4t_16 / 8, 16, 4, 16, 2, 2, ~0u, 1, 15, "4 threads a QPU, 15 a supergroup" },
+  };
+  struct v3d_scale_pack k;
+  v3d_scale_pack (0, 0, &k);
+  struct sys_screen bscr = { dst.cpu, 1600, 1000, 6400, 5, 0xFFFFFFFF, 0 };
+  struct scr_kind bk = { 0, 0, 4, { 255, 255, 255 } };
+  struct drm_riscos_present_rect all = { 0, 0, 1600, 1000, 0, 0 };
+  for (int lin = 1; lin >= 0; lin--)
+    for (unsigned i = 0; i < sizeof v / sizeof v[0]; i++)
+      {
+	/* lin 1: 1600x1000 (6300 workgroups); lin 0: 1584x1000 (6237,
+	   which neither 12 nor 15 divides: a part supergroup at the end) */
+	uint32_t W = lin ? 1600 : 1584;
+	memcpy (code.cpu, v[i].prog, v[i].words * 8);
+	v3d_scale_records (unif.cpu, unif.cpu + 64, src.b.gpu, 800, 500, 504, 4, 0, 0, lin);
+	uint32_t u[16 + 3 * 64];
+	int groups = v[i].nwrite == 1 ? v[i].rows : v[i].rows / v[i].nwrite;
+
+	uint32_t nu = v3d_scale_uniforms_g (u, groups, v[i].nlook, v[i].nwrite, v[i].wcfg, W, 1000,
+					    0, 0, W, 1000, dst.gpu, 6400, &k, unif.gpu, unif.gpu + 64);
+	memcpy (unif.cpu + 128, u, nu * 4);
+	memset (dst.cpu, 0x33, 1600 * 1000 * 4);
+	uint32_t handles[4] = { code.handle, unif.handle, src.b.handle, dst.handle };
+	struct drm_v3d_submit_csd c = {
+	  .bo_handles = (uintptr_t) handles, .bo_handle_count = 4,
+	};
+	v3d_scale_cfg_w (c.cfg, v[i].across, v[i].rows, v[i].threads, W, 1000, code.gpu, unif.gpu + 128);
+	c.cfg[3] = (v[i].wgs << 8) | ((v[i].wgs - 1) << 12) | 16;	/* (each workgroup a batch) */
+	unsigned frames = 20, t0 = now_cs ();
+	int ok = 1;
+	for (unsigned f = 0; f < frames && ok; f++)
+	  {
+	    c.out_sync = f == frames - 1 ? sync : 0;
+	    ok = ioctl_ (DRM_IOCTL_V3D_SUBMIT_CSD, &c) == 0;
+	  }
+	ok = ok && wait_sync (2000) == 0;
+	unsigned cs = now_cs () - t0;
+	char what[160];
+	snprintf (what, sizeof what, "%s, %s, %s: 20 in %u cs (%u.%u ms each)",
+		  lin ? "1600x1000" : "1584x1000", lin ? "bilinear" : "nearest", v[i].what, cs, cs / 2, cs % 2 * 5);
+	check (ok, what);
+	if (ok && v[i].check)
+	  {
+	    /* every 7th pixel, as the source gives it (a sparse copy of
+	       scaled_check's rule) */
+	    unsigned wrong = 0, n = 0;
+	    for (unsigned p = 0; p < W * 1000; p += 7, n++)
+	      {
+		struct drm_riscos_present_rect one = { (int) (p % W), (int) (p / W), 1, 1,
+						       (int) (p % W), (int) (p / W) };
+		wrong += scaled_check (&bscr, &bk, &src, lin, W, 1000, &one, 1) != 0;
+	      }
+	    if (wrong)
+	      printf ("%s    %u of %u pixels wrong\n", first_wrong, wrong, n);
+	    check (!wrong, "  its pixels as the source gives them");
+	  }
+	(void) all;
+      }
+  bo_free (&code);
+  bo_free (&unif);
+  bo_free (&src.b);
+  bo_free (&dst);
+}
+
 int
 main (int argc, char **argv)
 {
-  int hang = 0;
+  int hang = 0, scale = 0;
   const char *replay = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
+    else if (!strcmp (argv[i], "scale"))
+      scale = 1;			/* (0.38) test 14 only */
     else if (!strcmp (argv[i], "replay") && i + 1 < argc)
       replay = argv[++i];
     else if (!strcmp (argv[i], "show"))
@@ -1117,6 +1616,32 @@ main (int argc, char **argv)
   struct drm_syncobj_create sc = { 0, 0 };
   ioctl_ (DRM_IOCTL_SYNCOBJ_CREATE, &sc);
   sync = sc.handle;
+
+  if (scale)
+    {
+      printf ("\n14. Scaled presents (0.38): the GPU's compute job samples the frame\n");
+      test_scale ();
+      printf ("\n15. Where a scaled present's time goes (0.38)\n");
+      struct sys_screen scr;
+      if (sys_screen (&scr))
+	printf ("  (skipped: not on the Pi)\n");	/* (the build machine's GPU runs only csd_prog) */
+      else
+	{
+	  test_qpu_spread ();
+	  test_scale_time ();
+	}
+      uint32_t const *st = stats ();
+      check (st[ST_IRQS_EMPTY] == empty0 && st[ST_MMU_ERRORS] == mmu0,
+	     "no stray interrupts and no MMU errors in all that");
+      struct drm_syncobj_destroy sd = { sync, 0 };
+      ioctl_ (DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
+      sys_close (file);
+      printf (fails ? "\n%d failed.\n" : "\nAll passed.\n", fails);
+      if (results)
+	fclose (results);
+      status ();
+      return fails != 0;
+    }
 
   if (replay)
     {

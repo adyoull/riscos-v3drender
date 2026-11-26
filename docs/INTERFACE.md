@@ -157,9 +157,9 @@ is waiting for the GPU or the GPU for it.
 ## Presenting a frame to the screen (0.31)
 
 **`DRM_IOCTL_RISCOS_PRESENT`** (`'R'`, nr 4, write only,
-`_IOC(_IOC_WRITE, 'R', 0x04, 48)`): the GPU copies a program's finished
-frame (a BO) to the screen. This is EGL's swap for a window on the RISC OS
-desktop.
+`_IOC(_IOC_WRITE, 'R', 0x04, 56)`; 0.31-0.37's 48-byte form is still taken):
+the GPU copies a program's finished frame (a BO) to the screen. This is
+EGL's swap for a window on the RISC OS desktop.
 
 ```c
 struct drm_riscos_present_rect { __s32 dst_x, dst_y, width, height, src_x, src_y; };
@@ -171,10 +171,13 @@ struct drm_riscos_present
   __u32 rect_count, pad;          /* pad: 0 */
   __u64 rects;                    /* rect_count rectangles, at most 256 */
   __u32 in_sync, out_sync;        /* sync objects, 0: none */
+  __u32 scaled_width, scaled_height; /* (0.38) with SCALE */
 };
 #define DRM_RISCOS_PRESENT_SRC_UIF     1u
 #define DRM_RISCOS_PRESENT_VSYNC       2u
 #define DRM_RISCOS_PRESENT_SRC_UIF_XOR 4u
+#define DRM_RISCOS_PRESENT_SCALE       8u   /* (0.38) */
+#define DRM_RISCOS_PRESENT_LINEAR     16u   /* (0.38) bilinear */
 ```
 
 - **Rectangles:**
@@ -188,6 +191,15 @@ struct drm_riscos_present
   - Raster: `uif_height_or_stride` is bytes a row.
   - UIF, with `SRC_UIF`, or `SRC_UIF_XOR` for the XOR form: `uif_height_or_stride` is the padded height in pixels (Mesa's slice `padded_height`, a multiple of 8). It is given to the GPU in UIF blocks (8 rows). (0.37) A 32bpp UIF source is copied straight to the screen from its own tiles; only a rectangle's edges that don't start on a 64-pixel tile of the source (above and left of its first whole tile) are untiled into a raster staging buffer first. A rectangle from (0, 0) of the frame takes one pass. A 16bpp UIF source is untiled whole first, as before.
   - 32bpp UIF is checked against a model of the layout in the host test. 16bpp UIF (RGB565) follows the same rule, but no model checks it yet; the first Pi test will show whether it's right.
+- **Scaling (0.38):** with `SCALE`, the frame is shown at `scaled_width` x `scaled_height` (1 to 65535 each).
+  - The rectangles' `src_x`, `src_y` are then in the scaled frame, and they are clipped to it.
+  - Each screen pixel takes the source at the pixel's centre in the scaled frame: nearest, or bilinear with `LINEAR` (`LINEAR` without `SCALE`: `-EINVAL`).
+  - The source must be UIF (`SRC_UIF` or `SRC_UIF_XOR`), RGBA8 or RGB565, at most 4096x4096. The padding may be at most 15 UIF blocks (120 rows) past the height, and the XOR form needs a padded height of a whole number of 32 blocks (256 rows), as Mesa makes it.
+  - Shown at its own size with nearest, it's an ordinary present.
+  - Done by a compute job a rectangle: the GPU's texture unit samples the frame and its TMU writes the screen. A cache-clean job after the last rectangle carries `out_sync`.
+  - On the owner's Pi 4: 800x500 shown at 1600x1000 takes 3.5 ms of GPU time bilinear, 3.3 ms nearest (unscaled 1600x1000: 2.3 ms).
+  - The texture unit widens 5 and 6-bit channels by repeating their top bits (5-bit 3 reads as 24 of 255). Bilinear is within a step and 1/64 of the four texels' spread of the exact value.
+  - Older V3DRenders refuse `SCALE` with `-EINVAL`, so a check (`rect_count` 0) with it tells whether it's offered.
 - **Alpha:** always taken as 1. In 32bpp modes the top byte is written as FF.
 - **R/B order (0.32):** the swap is done when loading as RGBA8, as the GPU can't swap a 3-channel format (BGR565). An RGB565 source going to a screen in the other order is first copied to the staging buffer, as a UIF one is.
 - **Screen:** read afresh on each call:
@@ -199,7 +211,7 @@ struct drm_riscos_present
   - 16bpp 5:6:5 (C64K) and 1:5:5:5 (C32K), TBGR or TRGB.
   - Any other screen (4K colours, 8bpp and below, 24bpp packed, YCbCr): `-EINVAL`.
 - **Order:**
-  - The jobs go on the calling program's render queue.
+  - The jobs go on the calling program's render queue (scaled: its compute queue, then a cache clean).
   - They run after the program's earlier jobs that used the source BO, and after `in_sync`.
   - `out_sync` is signalled when the last of them has finished.
   - When every rectangle is clipped away, nothing is drawn and `out_sync` is signalled at once.
@@ -211,7 +223,7 @@ struct drm_riscos_present
   - `-EINVAL`: the screen, source, format, flags or a size isn't taken.
   - `-ENOENT`: no such BO.
   - `-ENOTTY`: not offered (an older V3DRender, or none). EGL falls back to its own copy.
-- **Statistics:** `*V3DRender` shows presents, rectangles, jobs, UIF rectangles straight to the screen, UIF edges untiled, UIF frames untiled, checks and refusals.
+- **Statistics:** `*V3DRender` shows presents, rectangles, jobs, UIF rectangles straight to the screen, UIF edges untiled, UIF frames untiled, scaled presents, checks and refusals.
 
 ## Memory layout (0.13)
 

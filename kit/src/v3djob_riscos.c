@@ -101,6 +101,26 @@ sys_ram_mb (void)
   return (unsigned) ((unsigned long long) pages * size >> 20);
 }
 
+void
+sys_cursors (int on)
+{
+  _swix (on ? OS_RestoreCursors : OS_RemoveCursors, 0);
+}
+
+const char *
+sys_screen (struct sys_screen *s)
+{
+  static const int vars[] = { 0, 3, 9, 6, 11, 12, 148, -1 };
+  int v[7];
+  _kernel_oserror *e = _swix (OS_ReadVduVariables, _INR (0, 1), vars, v);
+  if (e)
+    return e->errmess;
+  s->flags = (unsigned) v[0], s->ncolour = (unsigned) v[1], s->log2bpp = (unsigned) v[2];
+  s->stride = (unsigned) v[3], s->width = (unsigned) v[4] + 1, s->height = (unsigned) v[5] + 1;
+  s->base = (uint8_t *) (uintptr_t) (unsigned) v[6];
+  return 0;
+}
+
 int
 sys_place_at (uint32_t gpu)
 {

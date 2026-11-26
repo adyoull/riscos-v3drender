@@ -1,0 +1,8 @@
+| Scale: scaled presents (0.38). Loads V3DRender 0.38 from this folder
+| (replacing an older one), then V3DJob draws scaled frames into the top
+| left of the screen (up to 1600x1000), checks every pixel, times them,
+| and puts the screen back. Adds to Results.
+RMEnsure V3DRender 0.38 RMLoad <Obey$Dir>.V3DRender
+RMEnsure V3DRender 0.38 Error V3DRender 0.38 didn't load
+WimpSlot -min 24000K -max 24000K
+Run <Obey$Dir>.V3DJob scale -o <Obey$Dir>.Results

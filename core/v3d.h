@@ -278,6 +278,8 @@ struct v3d_dev
     uint32_t presents, rects, jobs, probes, refused, clipped_away, untiled;
     uint32_t direct, edges;		/* (0.37) UIF rectangles straight to the
 					   screen; their edges untiled first */
+    uint32_t code_handle, code_gpu;	/* (0.38) the scaling program */
+    uint32_t scaled, scaled_rects;	/* (0.38) scaled presents, and their rectangles */
     uint32_t last_error;
   } present;
   /* (0.31) the screen PRESENT draws to, read afresh each call (the
@@ -363,6 +365,7 @@ int v3d_bo_import_phys (struct v3d_dev *v3d, uint64_t pa, uint32_t bytes, int *b
 struct drm_riscos_present;
 int v3d_present (struct v3d_dev *v3d, int f, struct drm_riscos_present *args);
 void v3d_present_stop (struct v3d_dev *v3d);	/* waits, closes its file */
+
 void v3d_present_files_closed (struct v3d_dev *v3d);	/* (*V3DReset all) */
 uint32_t v3d_present_rcl (uint8_t *cl, uint32_t cap, uint32_t tile_list,
 			  uint32_t src, uint64_t load_g, uint32_t dst, uint64_t store_g,
@@ -381,6 +384,11 @@ v3d_internal_file (const struct v3d_dev *v3d, int f)
 int v3d_submit_render (struct v3d_dev *v3d, int f, uint32_t start, uint32_t end,
 		       const uint16_t *bos, uint32_t n, uint32_t in_sync,
 		       uint32_t out_sync, struct v3d_fence *fence);
+/* (0.38) a compute job likewise (cfg as DRM_V3D_SUBMIT_CSD's); with
+   clean, a cache-clean job after it carries the fences */
+int v3d_submit_compute (struct v3d_dev *v3d, int f, const uint32_t cfg[7],
+			const uint16_t *bos, uint32_t n, uint32_t in_sync,
+			uint32_t out_sync, int clean, struct v3d_fence *fence);
 int v3d_lookup_bo (struct v3d_dev *v3d, int f, uint32_t handle);	/* 0: none */
 void v3d_signal_syncobj (struct v3d_dev *v3d, int f, uint32_t handle);	/* done now */
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.38: scaled presents (26 November 2026)
+
+MESA asked for PRESENT to scale (its handoff of 25 November): its own blit wrote the scaled frame, then PRESENT read and wrote it again.
+- **Interface:** `DRM_RISCOS_PRESENT_SCALE` (8) shows the frame at the new fields `scaled_width` x `scaled_height`; `DRM_RISCOS_PRESENT_LINEAR` (16) for bilinear, else nearest. The rectangles' `src_x`, `src_y` are in the scaled frame. The struct is 56 bytes now; the 48-byte form is still taken (the new fields read as 0). UIF sources only (RGBA8 or RGB565, up to 4096x4096).
+- **How:** a compute job a rectangle, running a QPU program hand-assembled with Mesa's own packer (`tools/qpu/mkscale.c` makes `core/v3d_scale_prog.h`). Each thread is 16 pixels across and 16 rows down: the texture unit samples the frame at each pixel's centre (four rows' lookups in flight), the program packs the colour for the screen (RGBA8, 5:6:5 or 1:5:5:5, either R/B order), the TMU writes it, and the thread waits for its writes before ending. A cache-clean job after the last rectangle carries `out_sync`. The records and uniforms are built by `core/v3d_scale.h`, shared with the tests.
+- **Speed:** 800x500 shown at 1600x1000 on the owner's Pi 4: 3.5 ms bilinear, 3.3 ms nearest; the unscaled present is 2.3 ms. The key was 15 workgroups a supergroup: with one (Mesa 20.3.5's own setting) the threads ran nearly one at a time, 22 ms.
+- **Checked on the Pi** (V3DJob `scale`, kit 40): every pixel of scaled frames on the screen, nearest and bilinear, RGBA8 and RGB565, both UIF forms, rectangles from inside the frame, workgroups not filling the last supergroup; no MMU errors, timeouts or resets.
+- **Found on the Pi:** the texture unit widens 5 and 6-bit channels by repeating their top bits; bilinear weights are coarser than 1/256 (up to 3.3 steps off where the texels differ by nearly all of 255); a program ending with TMU writes in flight now and then hung the GPU (hence the wait).
+- **Refused:** a raster source; LINEAR without SCALE; a size of 0 or over 65535; more than 15 UIF blocks of padding; the XOR form at a padded height that isn't a whole number of 32 blocks.
+- **Core:** `v3d_submit_compute` (a compute job from the core, with an optional cache clean after it); `*V3DRender`'s Presents line counts scaled presents.
+- **Tests:**
+  - Host: `test/host/qpusim.c`, a QPU interpreter (Mesa's unpacker; the instructions, uniforms and TMU the programs use; it holds them to 4-thread register limits, thread switches, lookups in flight and alignment) runs the program in the simulated GPU; every pixel checked against a reference, in nine cases and every timing variant; 5371 checks. Deliberate faults (a channel's place, the padding, the clamp, the XOR form) are caught.
+  - Emulator: the module's compute jobs, their dispatch, uniforms, records and program; refusals; 180883 checks.
+  - Kit 40: `Scale` (tests 14 and 15). V3DJob is linked with UnixLib 5.0.3.11-rc10 (`UNIXLIB_DIR` in `build.sh`): the toolchain's UnixLib stopped it at start-up now and then ("EMT trap", in `fopen`); 20 of 20 starts were clean with rc10.
+
 ## 0.37: a UIF frame presented in one pass (25 November 2026)
 
 From MESA's figures (V3DRender 0.35, `presenttest`, 1600x1000 window): GPU present 149 fps against 176 for the CPU's plot, about 5 ms of GPU time a present.

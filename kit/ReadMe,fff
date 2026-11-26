@@ -1,3 +1,20 @@
+V3DRender 0.38: kit 40, scaled presents
+=======================================
+Scale (new) loads V3DRender 0.38 from this folder and runs V3DJob's
+tests 14 and 15:
+- 14: scaled frames drawn into the top left of the screen (up to
+  1600x1000; the patch is saved first and put back after), every pixel
+  checked against the source: nearest and bilinear, RGBA8 and RGB565,
+  both UIF forms, several rectangles. Then 100 presents of 800x500 at
+  1600x1000 timed (0.38 on the owner's Pi 4: 3.5 ms bilinear, 3.3 ms
+  nearest; the unscaled present 2.3 ms).
+- 15: the scaling program run straight as compute jobs, timed at 12 and
+  15 workgroups a supergroup, and at a width whose workgroups don't
+  fill the last supergroup, with the pixels checked.
+The desktop pauses while it runs (a few seconds). Please send Results.
+V3DJob in this kit is linked with UnixLib 5.0.3.11-rc10: the older
+UnixLib now and then stopped it at start-up with "EMT trap".
+
 V3DRender 0.19: kit 22
 ======================
 

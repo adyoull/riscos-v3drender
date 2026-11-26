@@ -117,6 +117,9 @@ class Pi4(Machine):
                 self.started.append(("bin", self.core.get(R["CT0QBA"]), value))
             if o == R["CT1QEA"]:
                 self.started.append(("render", self.core.get(R["CT1QBA"]), value))
+            if o == R["CSD_CFG0"]:                    # (0.38) a compute job starts
+                self.started.append(("csd", value) + tuple(self.core.get(R["CSD_CFG0"] + 4 * i, 0)
+                                                           for i in range(1, 7)))
             self.core[o] = value
             return
         if off == R["HUB_INT_CLR"]:
@@ -554,7 +557,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 37 and out[8] != 0, "version 0.37, statistics in r8")
+    check(out[0] == 38 and out[8] != 0, "version 0.38, statistics in r8")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
@@ -1401,6 +1404,86 @@ def test_031_present(data):
     check(err is None and not m.areas, "(0.31) finalised")
 
 
+def test_038_scale(data):
+    """(0.38) The scaled present through the module: a compute job per
+    rectangle with the scaling program, its uniforms and records, then the
+    cache clean that ends it"""
+    import re
+    FS = 0x3E000000
+    m = Pi4()
+    m.vdu = {0: 0, 3: 0xFFFFFFFF, 9: 5, 6: 7680, 11: 1919, 12: 1079, 148: 0xFE000000,
+             0x94: 0xFE000000, 0x95: 0xFE000000, 0x96: 7680 * 1080}
+    m.fs = (FS, 16 << 20)
+    m.screen_map = (0xFE000000, FS, 16 << 20)
+    m.screen_flags = 0
+    m.screen_da_flags = 1 << 5 | 1 << 4
+    mod = Module(m, data, 0x20010000)
+    check(initialise(mod, "NoWFI") is None, "(0.38) loads")
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    A = SCRATCH + 0x8000
+
+    def io(req, payload):
+        m.uc.mem_write(A, payload)
+        o, e2 = mod.swi(3, {0: f, 1: req, 2: A})
+        check(e2 is None, "ioctl raised no error: %s" % e2)
+        return o[0] - (1 << 32) if o[0] & 0x80000000 else o[0]
+    m.uc.mem_write(A, struct.pack("<IIII", 320 * 200 * 4, 0, 0, 0))
+    mod.swi(3, {0: f, 1: R["IOCTL_CREATE_BO"], 2: A})
+    _, _, h, off = struct.unpack("<IIII", bytes(m.uc.mem_read(A, 16)))
+    RECTS = A + 0x200
+    m.uc.mem_write(RECTS, struct.pack("<12i", 100, 50, 640, 400, 0, 0, 1900, 1070, 100, 100, 0, 0))
+
+    def present(flags=9, count=1, sw=640, sh=400, ph=200):
+        return io(R["IOCTL_PRESENT"], struct.pack("<8IQIIII", h, 0x34324241, flags, 320, 200, ph,
+                                                     count, 0, RECTS, 0, 0, sw, sh))
+    check(present(count=0) == 0, "(0.38) offered: a check with SCALE")
+    check(present(flags=8, count=0) == -22, "(0.38) SCALE needs a UIF source")
+    check(present(flags=1 | 16, count=0) == -22, "(0.38) LINEAR needs SCALE")
+    check(present(ph=200 + 16 * 8, count=0) == -22, "(0.38) UB_PAD over 15: -EINVAL")
+    n = len(m.started)
+    check(present(flags=9 | 16, count=2) == 0, "(0.38) a scaled present, bilinear, two rectangles")
+    jobs = [s for s in m.started[n:] if s[0] == "csd"]
+    check(len(jobs) == 1, "(0.38) the first rectangle's compute job started: %s" % jobs)
+    cfg = jobs[0][1:]
+    rows = int(re.search(r"#define V3D_SCALE_ROWS (\d+)", open("core/v3d_scale_prog.h").read()).group(1))
+    gy = (400 + rows - 1) // rows
+    check(cfg[0] == 40 << 16 and cfg[1] == gy << 16 and cfg[2] == 1 << 16 and cfg[3] == (15 << 8 | 14 << 12 | 16)
+          and cfg[4] == 40 * gy - 1 and cfg[5] & 7 == 6,
+          "(0.38) its dispatch (16 across, %d rows down each): %s" % (rows, [hex(c) for c in cfg]))
+    area = [a for a in m.areas.values() if a["name"] == "V3DRender buffers"][0]
+    words = [int(w, 16) for w in re.findall(r"0x([0-9a-f]{16})ull", open("core/v3d_scale_prog.h").read())]
+    code = struct.unpack("<%dQ" % len(words), bytes(m.uc.mem_read(area["base"] + (cfg[5] & ~7), 8 * len(words))))
+    check(list(code) == words and len(words) > 40, "(0.38) the program in its buffer (%d instructions)" % len(words))
+    nu = 16 + 3 * rows
+    u = struct.unpack("<%dI" % nu, bytes(m.uc.mem_read(area["base"] + cfg[6], 4 * nu)))
+    groups = ((((cfg[6] - 128) | 3, cfg[6] - 64) * 4 + (0xFFFFFFFF,) * 4) * (rows // 4))
+    check(u[0] == 639 and u[1] == 399 and u[2] == 0 and u[3] == 0 and u[4] == 0x3ACCCCCD and u[5] == 0x3B23D70A
+          and u[7] == 7680 and u[8] == 2 and u[9:12] == (0x437F0000,) * 3 and u[12:15] == (0, 8, 16)
+          and u[15] == 0xFF000000 and u[6] % 4 == 0 and u[16:] == groups,
+          "(0.38) its uniforms: %s" % [hex(x) for x in u])
+    tsr = bytes(m.uc.mem_read(area["base"] + cfg[6] - 128, 24))
+    smp = bytes(m.uc.mem_read(area["base"] + cfg[6] - 64, 24))
+    t = int.from_bytes(tsr, "little")
+    sm = int.from_bytes(smp, "little")
+    check(t & 0xFFFFFFFF == off and (t >> 58) & 0x3FFF == 320 and (t >> 72) & 0x3FFF == 200
+          and (t >> 100) & 0x7F == 4 and (t >> 134) & 1 and not (t >> 132) & 1 and (t >> 128) & 15 == 0,
+          "(0.38) the texture record: %s" % tsr.hex())
+    check(sm & 7 == 4 and (sm >> 48) & 0x1FF == 0o111, "(0.38) the sampler: bilinear, clamped: %s" % smp.hex())
+    m.finish(R["INT_CSDDONE"])
+    jobs = [s for s in m.started[n:] if s[0] == "csd"]
+    gy = (10 + rows - 1) // rows
+    check(len(jobs) == 2 and jobs[1][1] == 2 << 16 and jobs[1][2] == gy << 16 and jobs[1][5] == 2 * gy - 1,
+          "(0.38) then the clipped one (20x10: two workgroups across, %d down): %s" % (gy, jobs))
+    m.finish(R["INT_CSDDONE"])
+    m.output = ""
+    mod.command("V3DRender")
+    check("1 scaled)" in m.output, "(0.38) *V3DRender counts it:\n%s" % [l for l in m.output.splitlines() if "resent" in l])
+    mod.swi(2, {0: f})
+    err = mod.finalise()
+    check(err is None and not m.areas, "(0.38) finalised")
+
+
 def test_035_first_use(data):
     """(0.35) The GPU's memory and interrupt are taken on first use, not at
     load (Early: at load); FreeOnly takes only free pages"""
@@ -1596,7 +1679,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.37: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.38: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])
@@ -1720,6 +1803,7 @@ try:
     test_031_present(open(sys.argv[1], "rb").read())
     test_035_first_use(open(sys.argv[1], "rb").read())
     test_036_closedown(open(sys.argv[1], "rb").read())
+    test_038_scale(open(sys.argv[1], "rb").read())
 except (EmuError, UcError) as e:
     failures += 1
     print("FAIL:", e)

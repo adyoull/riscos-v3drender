@@ -526,6 +526,61 @@ v3d_submit_render (struct v3d_dev *v3d, int f, uint32_t start, uint32_t end,
   return 0;
 }
 
+/* (0.38) a compute job on file f's queue, from the core (PRESENT's
+   scaling): cfg as DRM_V3D_SUBMIT_CSD's, holding BOs bos[0..n-1], after
+   in_sync and earlier jobs on the BOs. With clean, a cache-clean job
+   follows it (the TMU's writes reach memory), and it is that job whose
+   fence goes to out_sync and *fence. */
+int
+v3d_submit_compute (struct v3d_dev *v3d, int f, const uint32_t cfg[7],
+		    const uint16_t *bos, uint32_t n, uint32_t in_sync,
+		    uint32_t out_sync, int clean, struct v3d_fence *fence)
+{
+  if (n > V3D_JOB_FEW_BOS || v3d->ver < V3D_GEN_41)
+    return -V3D_EINVAL;
+  struct v3d_job *job = new_job (v3d, f, V3D_CSD);
+  struct v3d_job *cj = job && clean ? new_job (v3d, f, V3D_CACHE_CLEAN) : 0;
+  if (!job || (clean && !cj))
+    {
+      if (job)
+	free_unsubmitted (v3d, job);
+      return -V3D_ENOMEM;
+    }
+  memset (&job->a.csd, 0, sizeof job->a.csd);
+  for (int i = 0; i < 7; i++)
+    job->a.csd.cfg[i] = cfg[i];
+  job->bos = job->few;
+  for (uint32_t i = 0; i < n; i++)
+    {
+      v3d_bo_get (v3d, bos[i]);
+      v3d_bo_cpu_clean (v3d, bos[i]);
+      job->bos[job->nbos++] = bos[i];
+    }
+  add_syncobj_dep (v3d, f, job, in_sync);
+  implicit_deps (v3d, job);
+  unsigned s = plat_irq_off ();
+  v3d_push_job (v3d, job);
+  attach_fences (v3d, f, job, 0);	/* the BOs' last user */
+  struct v3d_job *last = job;
+  if (cj)
+    {
+      struct v3d_fence cf = { V3D_CSD, job->seq };
+      add_dep (cj, cf);
+      v3d_push_job (v3d, cj);
+      last = cj;
+    }
+  if (out_sync)
+    attach_fences (v3d, f, last, out_sync);
+  if (fence)
+    {
+      fence->q = last->q;
+      fence->seq = last->seq;
+    }
+  v3d_pump (v3d);
+  plat_irq_restore (s);
+  return 0;
+}
+
 static int
 submit_tfu (struct v3d_dev *v3d, int f, struct drm_v3d_submit_tfu *args)
 {

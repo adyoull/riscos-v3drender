@@ -27,9 +27,20 @@
    lists, its own mapping of the screen and its staging buffer, closed
    with the last program.
 
+   (0.38) Scaled (DRM_RISCOS_PRESENT_SCALE): a compute job instead, one
+   a rectangle. A QPU program (v3d_scale_prog.h, made by tools/qpu/mkscale
+   with Mesa's packer) runs a 16-lane thread for each 16 pixels across
+   and V3D_SCALE_ROWS rows down (four rows' lookups at a time): the texture unit samples the source at each pixel's
+   centre in the scaled frame (nearest or bilinear, by the sampler
+   record; the four rows' lookups in flight together), the program packs
+   the colour for the screen, and the TMU writes it there. A cache-clean job after the last rectangle makes
+   the writes reach memory; it carries out_sync.
+
    Copyright (C) 2026 Andrew Youll. GNU GPL version 2 or later. */
 
 #include "v3d.h"
+#include "v3d_scale.h"
+#include "v3d_scale_prog.h"
 
 #define CL_BYTES (256u * 1024u)
 #define SLOT_BYTES ((CL_BYTES - 64u) / V3D_PRESENT_SLOTS & ~63u)
@@ -98,6 +109,22 @@ start (struct v3d_dev *v3d)
     p->slot_fence[i].seq = 0;
   p->scr_handle = p->stage_handle = 0;
   p->scr_bytes = p->stage_bytes = 0;
+  /* (0.38) the scaling program, in its own buffer */
+  struct drm_v3d_create_bo k = { .size = 4096 };
+  ret = ioctl_ (v3d, f, DRM_IOCTL_V3D_CREATE_BO, &k);
+  if (ret)
+    {
+      p->file = -1;
+      v3d_close (v3d, f);
+      return ret;
+    }
+  uint8_t *code = v3d_bo_cpu (v3d, v3d->files[f].handles[k.handle]);
+  const uint8_t *from = (const uint8_t *) v3d_scale_prog;
+  for (uint32_t i = 0; i < sizeof v3d_scale_prog; i++)
+    code[i] = from[i];
+  plat_barrier ();
+  p->code_handle = k.handle;
+  p->code_gpu = k.offset;
   return 0;
 }
 
@@ -106,6 +133,7 @@ forget (struct v3d_present *p)
 {
   p->file = -1;
   p->cl_cpu = 0;
+  p->code_handle = 0;
   p->scr_handle = p->stage_handle = 0;
   p->scr_bytes = p->stage_bytes = 0;
 }
@@ -413,6 +441,69 @@ present_uif (struct v3d_dev *v3d, int f, const struct drm_riscos_present *a,
   return 0;
 }
 
+#define SCALE_JOB_BYTES 512u		/* records 0-63, sampler 64-127, uniforms 128- */
+
+/* (0.38) a scaled frame, rectangle by rectangle: one compute job each,
+   the last followed by the cache clean that carries out_sync */
+static int
+present_scaled (struct v3d_dev *v3d, int f, const struct drm_riscos_present *a,
+		const struct v3d_screen *s, const struct drm_riscos_present_rect *r,
+		uint32_t src_gpu, int bo, int cl_bo, int scr_bo, uint32_t scr,
+		uint32_t sfmt_tex, int bgr)
+{
+  struct v3d_present *p = &v3d->present;
+  int code_bo = v3d_lookup_bo (v3d, p->file, p->code_handle);
+  if (!code_bo)
+    return -V3D_EINVAL;
+  struct v3d_scale_pack k;
+  v3d_scale_pack (s->kind == V3D_SCREEN_RGBA8 ? 0 : s->kind == V3D_SCREEN_565 ? 1 : 2,
+		  s->rb_swap, &k);
+  if ((scr | s->stride) & ((1u << k.log2bpp) - 1))
+    return -V3D_EINVAL;			/* the TMU writes whole, aligned pixels */
+  uint32_t sw = a->scaled_width, sh = a->scaled_height;
+  struct clipped c;
+  uint32_t left = 0, done = 0;
+  for (uint32_t i = 0; i < a->rect_count; i++)
+    left += clip (&r[i], sw, sh, s, &c);
+  for (uint32_t i = 0; i < a->rect_count; i++)
+    {
+      if (!clip (&r[i], sw, sh, s, &c))
+	continue;
+      uint32_t off;
+      int ret = room (v3d, SCALE_JOB_BYTES, &off);
+      if (ret)
+	return ret;
+      uint8_t *m = p->cl_cpu + off;
+      uint32_t at = p->cl_gpu + off;
+      v3d_scale_records (m, m + 64, src_gpu, a->width, a->height, a->uif_height_or_stride,
+			 sfmt_tex, (a->flags & DRM_RISCOS_PRESENT_SRC_UIF_XOR) != 0, bgr,
+			 (a->flags & DRM_RISCOS_PRESENT_LINEAR) != 0);
+      uint32_t u[V3D_SCALE_UNIFORMS (V3D_SCALE_ROWS)];
+      uint32_t nu = v3d_scale_uniforms (u, V3D_SCALE_ROWS, V3D_SCALE_GROUP, c.w, c.h, c.sx, c.sy, sw, sh,
+					scr + c.dy * s->stride + (c.dx << k.log2bpp), s->stride,
+					&k, at, at + 64);
+      volatile uint32_t *uw = (volatile uint32_t *) (void *) (m + 128);
+      for (uint32_t j = 0; j < nu; j++)
+	uw[j] = u[j];
+      plat_barrier ();
+      uint32_t cfg[7];
+      v3d_scale_cfg (cfg, V3D_SCALE_ROWS, V3D_SCALE_THREADS, c.w, c.h, p->code_gpu, at + 128);
+      int last = ++done == left;
+      uint16_t bos[4] = { (uint16_t) cl_bo, (uint16_t) code_bo, (uint16_t) bo, (uint16_t) scr_bo };
+      ret = v3d_submit_compute (v3d, f, cfg, bos, 4, a->in_sync, last ? a->out_sync : 0,
+				last, &p->slot_fence[p->slot]);
+      if (ret)
+	return ret;
+      p->at += SCALE_JOB_BYTES;
+      p->jobs++;
+      p->rects++;
+      p->scaled_rects++;
+    }
+  p->presents++;
+  p->scaled++;
+  return 0;
+}
+
 static int
 present (struct v3d_dev *v3d, int f, struct drm_riscos_present *a)
 {
@@ -420,8 +511,26 @@ present (struct v3d_dev *v3d, int f, struct drm_riscos_present *a)
   if (!v3d->present_screen)
     return -V3D_ENOTTY;
   if (a->flags & ~(DRM_RISCOS_PRESENT_SRC_UIF | DRM_RISCOS_PRESENT_VSYNC
-		   | DRM_RISCOS_PRESENT_SRC_UIF_XOR) || a->pad)
+		   | DRM_RISCOS_PRESENT_SRC_UIF_XOR | DRM_RISCOS_PRESENT_SCALE
+		   | DRM_RISCOS_PRESENT_LINEAR) || a->pad)
     return -V3D_EINVAL;
+  /* (0.38) scaled: a UIF source up to 4096 square, to a size the screen
+     could take; LINEAR only with SCALE. Shown at its own size and
+     nearest, it is a plain present. */
+  int scale = (a->flags & DRM_RISCOS_PRESENT_SCALE) != 0;
+  if (!scale && (a->flags & DRM_RISCOS_PRESENT_LINEAR))
+    return -V3D_EINVAL;
+  if (scale)
+    {
+      if (!(a->flags & (DRM_RISCOS_PRESENT_SRC_UIF | DRM_RISCOS_PRESENT_SRC_UIF_XOR))
+	  || !a->scaled_width || !a->scaled_height
+	  || a->scaled_width > 0xFFFF || a->scaled_height > 0xFFFF
+	  || a->width > 4096 || a->height > 4096 || v3d->ver < V3D_GEN_41)
+	return -V3D_EINVAL;
+      if (a->scaled_width == a->width && a->scaled_height == a->height
+	  && !(a->flags & DRM_RISCOS_PRESENT_LINEAR))
+	scale = 0;
+    }
   if (a->flags & DRM_RISCOS_PRESENT_VSYNC)
     return -V3D_EOPNOTSUPP;		/* not without waiting */
   if (a->rect_count > DRM_RISCOS_PRESENT_MAX_RECTS)
@@ -469,6 +578,13 @@ present (struct v3d_dev *v3d, int f, struct drm_riscos_present *a)
 	  uint32_t col = sbpp == 4 ? 32 : 64;
 	  if (v < a->height || (v & 7) || (v >> 3) > 0xFFFFF)
 	    return -V3D_EINVAL;
+	  if (scale && (v >> 3) - ((a->height + 7) >> 3) > 15)
+	    return -V3D_EINVAL;		/* (0.38) the texture's UB_PAD is 4 bits */
+	  /* (0.38) the XOR form only at a whole number of page-cache rows
+	     (32 UIF blocks), as Mesa makes it: else the texture unit's XOR
+	     reaches past the image */
+	  if (scale && (a->flags & DRM_RISCOS_PRESENT_SRC_UIF_XOR) && ((v >> 3) & 31))
+	    return -V3D_EINVAL;
 	  need = (uint64_t) ((a->width + col - 1) & ~(col - 1)) * v * sbpp;
 	}
       else
@@ -490,8 +606,9 @@ present (struct v3d_dev *v3d, int f, struct drm_riscos_present *a)
     (const struct drm_riscos_present_rect *) (uintptr_t) a->rects;
   struct clipped c;
   uint32_t left = 0;
+  uint32_t cw = scale ? a->scaled_width : a->width, ch = scale ? a->scaled_height : a->height;
   for (uint32_t i = 0; i < a->rect_count; i++)
-    if (clip (&r[i], a->width, a->height, &s, &c))
+    if (clip (&r[i], cw, ch, &s, &c))
       left++;
     else
       p->clipped_away++;
@@ -521,6 +638,11 @@ present (struct v3d_dev *v3d, int f, struct drm_riscos_present *a)
   uint64_t sg = G_FORMAT (dfmt) | G_STRIDE (s.stride);
   uint32_t scr = p->scr_gpu + s.off;
   int src_bo = bo;
+  /* (0.38) scaled: the texture's format (RGBA8 4, RGB565 6, R in its top
+     bits as DRM's), B and R swapped for ARGB/XRGB */
+  if (scale)
+    return present_scaled (v3d, f, a, &s, r, src_gpu, bo, cl_bo, scr_bo, scr,
+			   sbpp == 4 ? 4u : 6u, sbpp == 4 && sswap);
   /* (0.37) a 32bpp UIF source: each rectangle straight from it */
   if (uif && sbpp == 4)
     return present_uif (v3d, f, a, &s, r, src_gpu, bo, cl_bo, scr_bo, scr, dbpp, sg, swap);

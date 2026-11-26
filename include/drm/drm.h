@@ -147,7 +147,17 @@ struct drm_riscos_file_stats
    on the source; out_sync (0: none) is signalled when it has finished.
    DRM_RISCOS_PRESENT_VSYNC isn't offered: -EOPNOTSUPP. -EBUSY: the CPU
    caches the screen just now; copy it with the CPU this time. -ENOTTY:
-   not offered (EGL falls back). */
+   not offered (EGL falls back).
+
+   (0.38) Scaling: with DRM_RISCOS_PRESENT_SCALE, the source (UIF only,
+   up to 4096x4096) is shown at scaled_width x scaled_height; the
+   rectangles' src_x and src_y are in that scaled frame, and they are
+   clipped to it. Each screen pixel takes the source at its centre:
+   nearest, or bilinear with DRM_RISCOS_PRESENT_LINEAR. Done by a compute
+   job (the texture unit samples, the TMU writes the screen). Older
+   V3DRenders refuse the flag (-EINVAL), so a probe (rect_count 0) with
+   it tells whether it is offered. Callers with the 0.31 struct (no
+   scaled_ fields) are unaffected. */
 struct drm_riscos_present_rect { __s32 dst_x, dst_y, width, height, src_x, src_y; };
 struct drm_riscos_present
 {
@@ -157,10 +167,13 @@ struct drm_riscos_present
   __u32 rect_count, pad;
   __u64 rects;
   __u32 in_sync, out_sync;
+  __u32 scaled_width, scaled_height;	/* (0.38) with _SCALE */
 };
 #define DRM_RISCOS_PRESENT_SRC_UIF 1u
 #define DRM_RISCOS_PRESENT_VSYNC 2u
 #define DRM_RISCOS_PRESENT_SRC_UIF_XOR 4u
+#define DRM_RISCOS_PRESENT_SCALE 8u	/* (0.38) shown at scaled_width x _height */
+#define DRM_RISCOS_PRESENT_LINEAR 16u	/* (0.38) bilinear (else nearest) */
 #define DRM_RISCOS_PRESENT_MAX_RECTS 256u
 #define DRM_FORMAT_ARGB8888 0x34325241u	/* 'AR24': B, G, R, A bytes */
 #define DRM_FORMAT_XRGB8888 0x34325258u	/* 'XR24' */

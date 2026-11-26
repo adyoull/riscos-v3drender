@@ -12,10 +12,24 @@ mkdir -p out/obj
 CORE="core/v3d_hw.c core/v3d_sched.c core/v3d_bo.c core/v3d_ioctl.c core/v3d_2d.c core/v3d_present.c"
 INC="-Iinclude -Icore -Icore/compat"
 
-# the host test, with the address and undefined-behaviour checkers
-mkdir -p out/cl2d
-gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined $INC \
-  -o out/sim test/host/sim.c $CORE
+# (0.38) PRESENT's scaling program, assembled with Mesa's QPU packer
+# (must match the copy in core/)
+QPU="tools/qpu/mesa/qpu_instr.c tools/qpu/mesa/qpu_pack.c tools/qpu/mesa/qpu_disasm.c"
+gcc -D_GNU_SOURCE -std=gnu11 -Itools/qpu/mesa -o out/mkscale tools/qpu/mkscale.c $QPU
+out/mkscale out/v3d_scale_prog.h out/scale_progs.h
+cmp out/v3d_scale_prog.h core/v3d_scale_prog.h
+cmp out/scale_progs.h kit/src/scale_progs.h
+
+# the host test, with the address and undefined-behaviour checkers; its
+# compute jobs run in a QPU interpreter (test/host/qpusim.c, decoding
+# with Mesa's unpacker)
+mkdir -p out/cl2d out/qpu
+for c in $QPU; do
+  gcc -D_GNU_SOURCE -std=gnu11 -O1 -g -fsanitize=address,undefined -Itools/qpu/mesa \
+    -c -o out/qpu/$(basename "${c%.c}").o "$c" 2> /dev/null
+done
+gcc -D_GNU_SOURCE -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined $INC \
+  -Itools/qpu/mesa -o out/sim test/host/sim.c test/host/qpusim.c $CORE out/qpu/*.o -lm
 out/sim
 
 T=${RISCOS_TOOLCHAIN:?set RISCOS_TOOLCHAIN}/bin/arm-riscos-gnueabihf-
@@ -65,23 +79,27 @@ out/cltest out/cl > /dev/null
 python3 -B test/host/cldecode.py test/host/v3d_packet.xml out/cl | tail -1
 python3 -B test/host/cl2d.py test/host/v3d_packet.xml out/cl2d
 gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined $INC -Ikit/src \
-  -o out/jobhost kit/src/v3djob.c kit/src/clbuild.c test/host/jobhost.c $CORE
+  -o out/jobhost kit/src/v3djob.c kit/src/clbuild.c test/host/jobhost.c $CORE -lm
 out/jobhost | grep -E "passed|failed"
 out/jobhost hang | grep -E "passed|failed"
+out/jobhost scale | grep -E "passed|failed|skipped"
 python3 -B tools/v3ddump.py out/obj/hang.dump > out/obj/hang.txt
 { out/jobhost replay out/obj/hang.dump || true; } | grep -q "16 failed" && echo "replay: ok" || { echo "replay: FAIL"; exit 1; }
 grep -q "Hung: bin job" out/obj/hang.txt && grep -q "Wait on Semaphore" out/obj/hang.txt && grep -q "Set Base: address=0x1000" out/obj/hang.txt && grep -q "Tile alloc (qma) 00001000" out/obj/hang.txt \
   && grep -q "Clear Colors\|Tile Rendering Mode Cfg" out/obj/hang.txt && echo "v3ddump: ok" || { echo "v3ddump: FAIL"; exit 1; }
 AC="-std=gnu11 -O2 -mfpu=vfpv3 -mfloat-abi=hard -Wall -Wextra -Werror"
-${T}gcc $AC -Iinclude -Ikit/src -static -o out/obj/v3djob.elf kit/src/v3djob.c \
-  kit/src/v3djob_riscos.c kit/src/clbuild.c
+# (0.38) UNIXLIB_DIR: a folder with another libunixlib.a to link the kit
+# with (riscos-unixlib's release candidates); else the toolchain's
+UL=${UNIXLIB_DIR:+-L$UNIXLIB_DIR}
+${T}gcc $AC -Iinclude -Ikit/src -Icore -static $UL -o out/obj/v3djob.elf kit/src/v3djob.c \
+  kit/src/v3djob_riscos.c kit/src/clbuild.c -lm
 ${T}strip out/obj/v3djob.elf
 "${RISCOS_TOOLCHAIN}/bin/elf2aif" -e out/obj/v3djob.elf "out/obj/V3DJob,ff8" > /dev/null
 
 # the Pi test kit
 cp "out/V3DRender,ffa" out/obj/
 python3 tools/mkkit.py out/V3DRenderTest.zip V3DRenderTest kit/ReadMe,fff kit/Check,feb \
-  kit/HangTest,feb kit/Replay,feb kit/V3DCheck,fd1 kit/Desk2D,feb kit/Draw2D,fd1 kit/Time2D,feb kit/Time2DProg,fd1 "out/obj/V3DJob,ff8" "out/obj/V3DRender,ffa" \
+  kit/HangTest,feb kit/Replay,feb kit/Scale,feb kit/V3DCheck,fd1 kit/Desk2D,feb kit/Draw2D,fd1 kit/Time2D,feb kit/Time2DProg,fd1 "out/obj/V3DJob,ff8" "out/obj/V3DRender,ffa" \
   "kit/RISC3D,ffa" "kit/MesaJob,ffd"
 ls -la "out/V3DRender,ffa" out/V3DRenderTest.zip
 # (delivered kits are numbered: V3DRenderTest-2.zip was 0.02's)
