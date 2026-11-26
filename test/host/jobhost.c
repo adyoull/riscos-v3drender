@@ -47,6 +47,8 @@ void plat_cache_clean (const void *p, uint32_t n) { (void) p; (void) n; cache_cl
 void plat_cache_inval (const void *p, uint32_t n) { (void) p; (void) n; cache_invals++; }
 void plat_zero_pages (void *p, uint32_t n) { memset (p, 0, n); }
 void plat_pages_release (struct v3d_dev *v, uint32_t f, uint32_t n) { (void) v; (void) f; (void) n; }
+int plat_area_grow (struct v3d_dev *v, uint32_t s) { (void) v; (void) s; return -1; }
+void plat_area_shrink (struct v3d_dev *v, uint32_t s) { (void) v; (void) s; }
 void plat_gpu_reset (struct v3d_dev *v) { (void) v; resets++; hung = 0; csd_hung = 0; memset (busy, 0, sizeof busy); }
 uint32_t plat_time_cs (void) { return time_cs; }
 static uint64_t ns_ticks;

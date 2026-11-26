@@ -57,14 +57,114 @@ taken (struct v3d_dev *v3d, uint32_t p, int avoid)
   return (taken_word (v3d, p >> 5, avoid) >> (p & 31)) & 1;
 }
 
-/* first fit; whole free words are skipped 32 pages at a time */
+/* ---- (0.39) the area's segments ---- */
+
+static uint32_t
+seg_size (struct v3d_dev *v3d)
+{
+  return v3d->seg_shift ? 1u << v3d->seg_shift : v3d->area_pages;
+}
+
+static uint32_t
+nsegs (struct v3d_dev *v3d)
+{
+  return v3d->seg_shift ? v3d->nsegs : 1;
+}
+
 static int
-find_pages (struct v3d_dev *v3d, uint32_t n, uint32_t *first, int avoid)
+seg_made (struct v3d_dev *v3d, uint32_t s)
+{
+  return v3d->seg_shift ? v3d->seg_base[s] != 0 : s == 0;
+}
+
+/* segment s's pages, lo..hi-1 (page 0 never) */
+static void
+seg_range (struct v3d_dev *v3d, uint32_t s, uint32_t *lo, uint32_t *hi)
+{
+  if (!v3d->seg_shift)
+    {
+      *lo = 1;
+      *hi = v3d->area_pages;
+      return;
+    }
+  *lo = s << v3d->seg_shift;
+  *hi = *lo + v3d->seg_pages[s];
+  if (!*lo)
+    *lo = 1;
+}
+
+static int
+same_seg (struct v3d_dev *v3d, uint32_t a, uint32_t b)
+{
+  return !v3d->seg_shift || (a >> v3d->seg_shift) == (b >> v3d->seg_shift);
+}
+
+/* segment s made, if it isn't (not inside GraphicsV) */
+static int
+seg_ensure (struct v3d_dev *v3d, uint32_t s)
+{
+  if (seg_made (v3d, s))
+    return 1;
+  if (v3d->no_page_ops || s >= nsegs (v3d))
+    return 0;
+  if (plat_area_grow (v3d, s) || !v3d->seg_base[s])
+    {
+      v3d->seg_base[s] = 0;
+      return 0;
+    }
+  v3d->stats.segs_grown++;
+  uint32_t most = v3d->area_pages - (s << v3d->seg_shift);
+  if (v3d->seg_pages[s] > seg_size (v3d))
+    v3d->seg_pages[s] = seg_size (v3d);
+  if (v3d->seg_pages[s] > most)
+    v3d->seg_pages[s] = most;
+  return 1;
+}
+
+/* (0.39) segments other than the first, with no page in use or kept,
+   back to RISC OS (when no program has the GPU open; the pool is empty
+   by then) */
+void
+v3d_area_shrink (struct v3d_dev *v3d)
+{
+  if (!v3d->seg_shift || v3d->no_page_ops || !v3d->page_map)
+    return;
+  for (uint32_t s = v3d->nsegs; s-- > 1;)
+    {
+      if (!v3d->seg_base[s])
+	continue;
+      uint32_t lo = s << v3d->seg_shift, hi = lo + v3d->seg_pages[s], any = 0;
+      for (uint32_t w = lo >> 5; w < (hi + 31) >> 5 && !any; w++)
+	any = v3d->page_map[w] | v3d->page_backed[w];
+      if (any)
+	continue;
+      plat_area_shrink (v3d, s);
+      v3d->stats.segs_shrunk++;
+      v3d->seg_base[s] = 0;
+      v3d->seg_pages[s] = 0;
+    }
+}
+
+uint32_t
+v3d_area_made_pages (struct v3d_dev *v3d)
+{
+  if (!v3d->seg_shift)
+    return v3d->area_pages;
+  uint32_t n = 0;
+  for (uint32_t s = 0; s < v3d->nsegs; s++)
+    if (v3d->seg_base[s])
+      n += v3d->seg_pages[s];
+  return n;
+}
+
+/* first fit in lo..hi-1; whole free words are skipped 32 pages at a time */
+static int
+find_pages (struct v3d_dev *v3d, uint32_t n, uint32_t *first, int avoid, uint32_t lo, uint32_t hi)
 {
   uint32_t run = 0, start = 0;
-  for (uint32_t p = 1; p < v3d->area_pages;)
+  for (uint32_t p = lo; p < hi;)
     {
-      if ((p & 31) == 0 && p + 32 <= v3d->area_pages)
+      if ((p & 31) == 0 && p + 32 <= hi)
 	{
 	  uint32_t w = taken_word (v3d, p >> 5, avoid);
 	  if (w == 0)
@@ -130,32 +230,75 @@ range_free (struct v3d_dev *v3d, uint32_t p, uint32_t n)
   return range_ok (v3d, p, n, 0);
 }
 
+/* (0.39) The alignment a BO of n pages gets: 256 pages (1 MB) or 16
+   (64 KB), so the GPU's MMU can use its big entries, but only where the
+   gap to the next aligned place wastes at most 1/16 of the BO. 0.13-0.38
+   aligned every BO of 16 pages or more: Mesa makes many of 2^k + 1 pages
+   (1 MB + 4 KB), each leaving 255 (or 15) pages behind it that only
+   smaller BOs can use, and David Sharp's Doom 3 (about 4,900 BOs) left
+   the free space all in 15-page holes, refusing a 5 MB BO with 230 MB
+   free. A 257-page BO now goes on a 16-page boundary (64 KB entries for
+   all but its last page, 15 pages left over); a 17-page one isn't
+   aligned. */
+uint32_t
+v3d_bo_align (uint32_t n)
+{
+  if (n >= 256 && (256 - (n & 255)) % 256 <= n / 16)
+    return 256;
+  if (n >= 16 && (16 - (n & 15)) % 16 <= n / 16)
+    return 16;
+  return 1;
+}
+
 /* Aligned BOs are placed from the top of the area down, the rest first
    fit from the bottom, so the small ones don't break up the aligned
    space (and a *V3DDump's small BOs still replay at their addresses). */
 static int
-find_pages_aligned (struct v3d_dev *v3d, uint32_t n, uint32_t *first, int avoid)
+find_pages_aligned (struct v3d_dev *v3d, uint32_t n, uint32_t *first, int avoid, uint32_t lo, uint32_t hi)
 {
-  uint32_t align = n >= 256 ? 256 : n >= 16 ? 16 : 1;
-  if (align > 1 && n < v3d->area_pages)
-    for (uint32_t p = (v3d->area_pages - n) & ~(align - 1); p >= align; p -= align)
-      if (range_ok (v3d, p, n, avoid))
-	{
-	  *first = p;
-	  return 1;
-	}
-  return find_pages (v3d, n, first, avoid);
+  uint32_t align = v3d_bo_align (n);
+  if (align > 1 && hi > lo && hi - lo >= n)
+    for (uint32_t p = (hi - n) & ~(align - 1); p >= lo; p -= align)
+      {
+	if (range_ok (v3d, p, n, avoid))
+	  {
+	    *first = p;
+	    return 1;
+	  }
+	if (p < align)
+	  break;
+      }
+  return find_pages (v3d, n, first, avoid, lo, hi);
 }
 
-/* a new place: clear of the pool if there is room, else anywhere free */
+static int
+find_in (struct v3d_dev *v3d, uint32_t n, uint32_t *first, int aligned, int avoid, uint32_t s)
+{
+  uint32_t lo, hi;
+  seg_range (v3d, s, &lo, &hi);
+  if (hi <= lo || hi - lo < n)
+    return 0;
+  return aligned ? find_pages_aligned (v3d, n, first, avoid, lo, hi)
+    : find_pages (v3d, n, first, avoid, lo, hi);
+}
+
+/* a new place: clear of the pool if there is room, else anywhere free;
+   (0.39) in the segments made, else in a new one */
 static int
 find_place (struct v3d_dev *v3d, uint32_t n, uint32_t *first, int aligned)
 {
-  if (v3d->no_page_ops)			/* (0.26) kept pages can't go back now */
-    return aligned ? find_pages_aligned (v3d, n, first, 1) : find_pages (v3d, n, first, 1);
-  if (aligned)
-    return find_pages_aligned (v3d, n, first, 1) || find_pages_aligned (v3d, n, first, 0);
-  return find_pages (v3d, n, first, 1) || find_pages (v3d, n, first, 0);
+  for (int avoid = 1; avoid >= 0; avoid--)
+    {
+      for (uint32_t s = 0; s < nsegs (v3d); s++)
+	if (seg_made (v3d, s) && find_in (v3d, n, first, aligned, avoid, s))
+	  return 1;
+      if (v3d->no_page_ops)		/* (0.26) kept pages can't go back now */
+	return 0;
+    }
+  for (uint32_t s = 0; s < nsegs (v3d); s++)
+    if (!seg_made (v3d, s) && seg_ensure (v3d, s))
+      return find_in (v3d, n, first, aligned, 1, s);
+  return 0;
 }
 
 /* ---- (0.25) the page pool ----
@@ -195,13 +338,14 @@ pooled_word (struct v3d_dev *v3d, uint32_t w, int cached)
 
 /* first fit of n pooled pages of the kind, starting at a multiple of align */
 static int
-find_pooled (struct v3d_dev *v3d, uint32_t n, uint32_t align, int cached, uint32_t *first)
+find_pooled_in (struct v3d_dev *v3d, uint32_t n, uint32_t align, int cached, uint32_t *first,
+		uint32_t lo, uint32_t hi)
 {
   uint32_t start = 0, in = 0;
-  for (uint32_t p = 1; p < v3d->area_pages;)
+  for (uint32_t p = lo; p < hi;)
     {
       uint32_t w = pooled_word (v3d, p >> 5, cached);
-      if ((p & 31) == 0 && p + 32 <= v3d->area_pages && (w == 0 || w == ~0u))
+      if ((p & 31) == 0 && p + 32 <= hi && (w == 0 || w == ~0u))
 	{
 	  if (w == 0)
 	    {
@@ -232,6 +376,21 @@ find_pooled (struct v3d_dev *v3d, uint32_t n, uint32_t align, int cached, uint32
 	  return 1;
 	}
     }
+  return 0;
+}
+
+/* (0.39) in each segment made: a BO never crosses into the next */
+static int
+find_pooled (struct v3d_dev *v3d, uint32_t n, uint32_t align, int cached, uint32_t *first)
+{
+  for (uint32_t s = 0; s < nsegs (v3d); s++)
+    if (seg_made (v3d, s))
+      {
+	uint32_t lo, hi;
+	seg_range (v3d, s, &lo, &hi);
+	if (find_pooled_in (v3d, n, align, cached, first, lo, hi))
+	  return 1;
+      }
   return 0;
 }
 
@@ -270,7 +429,7 @@ v3d_pool_trim (struct v3d_dev *v3d, uint32_t keep)
 	}
       uint32_t n = 1;
       int c = bit (v3d->page_backed_cached, p);
-      while (p + n < v3d->area_pages && v3d->pool_pages - n > keep
+      while (p + n < v3d->area_pages && same_seg (v3d, p, p + n) && v3d->pool_pages - n > keep
 	     && bit (v3d->page_backed, p + n) && !bit (v3d->page_map, p + n)
 	     && bit (v3d->page_backed_cached, p + n) == c)
 	n++;
@@ -439,7 +598,7 @@ v3d_bo_create_cached (struct v3d_dev *v3d, uint32_t bytes, int cached, int *bo_o
   if (bytes == 0)
     return -V3D_EINVAL;
   uint32_t n = (bytes + V3D_PAGE - 1) / V3D_PAGE, first;
-  if (n >= v3d->area_pages)
+  if (n >= v3d->area_pages || n > seg_size (v3d))
     {
       v3d_bo_refused (v3d, V3D_REFUSED_SPACE, bytes);
       return -V3D_ENOMEM;
@@ -451,10 +610,11 @@ v3d_bo_create_cached (struct v3d_dev *v3d, uint32_t bytes, int cached, int *bo_o
       return -V3D_ENOMEM;
     }
   uint64_t t0 = plat_time_ns ();
-  uint32_t at = v3d->place_at, align = n >= 256 ? 256 : n >= 16 ? 16 : 1;
+  uint32_t at = v3d->place_at, align = v3d_bo_align (n);
   v3d->place_at = 0;
   cached = cached != 0;
-  if (at && at + n <= v3d->area_pages && range_free (v3d, at, n))
+  if (at && at + n <= v3d->area_pages && same_seg (v3d, at, at + n - 1)
+      && seg_ensure (v3d, v3d->seg_shift ? at >> v3d->seg_shift : 0) && range_free (v3d, at, n))
     first = at;				/* (0.13) the replay's address */
   else if (!(v3d->pool_pages >= n
 	     && ((align > 1 && find_pooled (v3d, n, align, cached, &first))
@@ -521,7 +681,7 @@ v3d_bo_import (struct v3d_dev *v3d, uintptr_t cpu, uint32_t bytes, int *bo_out)
   if (bytes == 0 || (cpu & (V3D_PAGE - 1)) || (bytes & (V3D_PAGE - 1)))
     return -V3D_EINVAL;
   uint32_t n = bytes / V3D_PAGE, first;
-  if (n >= v3d->area_pages)
+  if (n >= v3d->area_pages || n > seg_size (v3d))
     return -V3D_ENOMEM;
   uint64_t *pa = plat_alloc (n * sizeof *pa);
   if (!pa)
@@ -566,7 +726,7 @@ v3d_bo_import_phys (struct v3d_dev *v3d, uint64_t pa, uint32_t bytes, int *bo_ou
   if (bytes == 0 || (pa & (V3D_PAGE - 1)) || (bytes & (V3D_PAGE - 1)))
     return -V3D_EINVAL;
   uint32_t n = bytes / V3D_PAGE, first;
-  if (n >= v3d->area_pages)
+  if (n >= v3d->area_pages || n > seg_size (v3d))
     return -V3D_ENOMEM;
   uint64_t *pas = plat_alloc (n * sizeof *pas);
   if (!pas)

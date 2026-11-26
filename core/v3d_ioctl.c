@@ -152,6 +152,8 @@ v3d_close (struct v3d_dev *v3d, int f)
   /* (0.25) the last program gone: its pooled pages back to RISC OS
      (BOs its jobs still hold go back as the jobs are released) */
   v3d_pool_trim (v3d, v3d_programs_open (v3d) ? v3d->pool_max : 0);
+  if (!v3d_programs_open (v3d))
+    v3d_area_shrink (v3d);		/* (0.39) and the area's empty segments */
 }
 
 /* ---- v3d_bo.c ---- */

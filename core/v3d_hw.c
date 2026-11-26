@@ -225,7 +225,7 @@ v3d_record_hang (struct v3d_dev *v3d, struct v3d_job *job)
       uint32_t a = h->words_at + 4 * i;
       int abo = ca ? v3d_bo_at (v3d, a) : 0;
       h->words[i] = abo && !v3d->bos[abo].imported
-	? *(volatile uint32_t *) (v3d->area + a) : 0;	/* (imported: maybe not mapped now) */
+	? *(volatile uint32_t *) (v3d_page_cpu (v3d, a >> 12) + (a & 4095)) : 0;	/* (imported: maybe not mapped now) */
     }
   if (v3d->stats.first_hang.q == ~0u)
     v3d->stats.first_hang = *h;
@@ -369,11 +369,17 @@ v3d_overflow_supply (struct v3d_dev *v3d)
   if (!bin)
     return;
   struct v3d_job *render = bin->a.cl.render;
+  /* (0.39) the platform tops the pool up soon after (a callback) */
+  v3d->page_work_due = 1;
   if (!v3d->noverflow_pool || render->noverflow == V3D_JOB_OVERFLOWS)
     {
       v3d->stats.overflow_misses++;	/* the job will time out */
+      /* (0.39) unless the pool is topped up first: then v3d_service
+	 supplies it (the interrupt isn't raised again) */
+      v3d->oom_waiting = render->noverflow < V3D_JOB_OVERFLOWS;
       return;
     }
+  v3d->oom_waiting = 0;
   int bo = v3d->overflow_pool[--v3d->noverflow_pool];
   render->overflow[render->noverflow++] = (uint16_t) bo;
   v3d->stats.overflows++;
@@ -406,6 +412,7 @@ v3d_irq (struct v3d_dev *v3d)
     }
   if ((intsts & V3D_INT_FLDONE) && v3d->active[V3D_BIN])
     {
+      v3d->oom_waiting = 0;
       v3d_job_done (v3d, V3D_BIN, 0);
       handled = 1;
     }

@@ -29,7 +29,7 @@ static uint32_t now_cs = 1000;
 static int resets, auto_finish, logs;
 static uint8_t *area;
 static uint32_t area_pages = 4096;	/* 16 MB */
-static uint8_t claimed[4096];
+static uint8_t claimed[65536];
 static int claim_fails, claims, releases;	/* (0.25, 0.26) */
 static uint32_t pt[1 << 20];
 
@@ -160,6 +160,33 @@ plat_pages_release (struct v3d_dev *v3d, uint32_t first, uint32_t n)
     claimed[p] = 0;
 }
 
+/* (0.39) the area's segments, in the one calloc'd area */
+static unsigned grows, shrinks, grow_fails, grow_pages_less;
+int
+plat_area_grow (struct v3d_dev *v3d, uint32_t s)
+{
+  if (grow_fails)
+    {
+      grow_fails--;
+      return -1;
+    }
+  grows++;
+  v3d->seg_base[s] = area + ((size_t) s << v3d->seg_shift) * 4096;
+  v3d->seg_pages[s] = (1u << v3d->seg_shift) - grow_pages_less;
+  return 0;
+}
+void
+plat_area_shrink (struct v3d_dev *v3d, uint32_t s)
+{
+  uint32_t lo = s << v3d->seg_shift;
+  for (uint32_t p = lo; p < lo + v3d->seg_pages[s]; p++)
+    if (claimed[p])
+      {
+	printf ("FAIL: segment %u given back with page %u claimed\n", s, p);
+	exit (1);
+      }
+  shrinks++;
+}
 void plat_gpu_reset (struct v3d_dev *v3d) { (void) v3d; resets++; memset (busy, 0, sizeof busy); }
 uint32_t plat_time_cs (void) { return now_cs; }
 static uint64_t ns_ticks;
@@ -2181,6 +2208,113 @@ scaled_wrong (const uint8_t *sp, const struct drm_riscos_present *a,
   return wrong;
 }
 
+/* (0.39) the alignment that no longer strands space; the area in
+   segments, made as BOs need them and given back when empty */
+static uint32_t
+fill_percent (int f, const uint32_t *sizes, int nsizes, uint32_t *made)
+{
+  static uint32_t hs[20000];
+  uint32_t n = 0, pages = 0, free0 = dev->area_pages - dev->pages_used;	/* (the binner's pool is in) */
+  for (int i = 0; n < 20000; i++)
+    {
+      struct drm_v3d_create_bo c = { .size = sizes[i % nsizes] * 4096 };
+      if (ioctl_ (f, DRM_IOCTL_V3D_CREATE_BO, &c))
+	break;
+      hs[n++] = c.handle;
+      pages += sizes[i % nsizes];
+    }
+  for (uint32_t i = 0; i < n; i++)
+    {
+      struct drm_gem_close g = { .handle = hs[i] };
+      ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &g);
+    }
+  *made = n;
+  return (uint32_t) ((uint64_t) pages * 100 / free0);
+}
+
+static void
+test_039_area (void)
+{
+  CHECK (v3d_bo_align (1) == 1 && v3d_bo_align (15) == 1 && v3d_bo_align (16) == 16
+	 && v3d_bo_align (17) == 1 && v3d_bo_align (255) == 16 && v3d_bo_align (256) == 256
+	 && v3d_bo_align (257) == 16 && v3d_bo_align (272) == 16 && v3d_bo_align (513) == 16
+	 && v3d_bo_align (4095) == 256 && v3d_bo_align (4097) == 256 && v3d_bo_align (4352) == 256);
+  /* fragmentation, as David Sharp's BOFrag: Mesa's 2^k + 1 page sizes
+     until one is refused (0.38: refused about half full) */
+  uint32_t keep = area_pages;
+  area_pages = 16384;			/* 64 MB */
+  setup (42);
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  dev->pool_max = 0;
+  int f = v3d_open (dev, 5);
+  static const uint32_t mesa1[] = { 257 }, mixed[] = { 257, 129, 65, 33, 17, 9, 5, 3, 2, 1, 513 };
+  uint32_t made, pc = fill_percent (f, mesa1, 1, &made);
+  printf ("  BOFrag: 1 MB + 4 KB buffers fill the area to %u%% (%u)\n", pc, made);
+  CHECK (pc >= 93);
+  pc = fill_percent (f, mixed, 11, &made);
+  printf ("  BOFrag: mixed sizes fill it to %u%% (%u)\n", pc, made);
+  CHECK (pc >= 93);
+  v3d_close (dev, f);
+  teardown ();
+
+  /* segments of 4096 pages (16 MB), up to 4 */
+  setup (42);
+  dev->seg_shift = 12;
+  dev->nsegs = 4;
+  dev->seg_base[0] = area;
+  dev->seg_pages[0] = 4096;
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  grows = shrinks = 0;
+  f = v3d_open (dev, 5);
+  uint32_t h[4], off[4];
+  for (int i = 0; i < 3; i++)
+    h[i] = bo_new (f, 3000 * 4096, &off[i]);
+  CHECK (grows == 2 && dev->stats.segs_grown == 2);
+  int across = 0, distinct = (off[0] >> 24) != (off[1] >> 24) && (off[1] >> 24) != (off[2] >> 24)
+    && (off[0] >> 24) != (off[2] >> 24);
+  for (int i = 0; i < 3; i++)
+    across |= (off[i] >> 24) != ((off[i] + 3000 * 4096 - 1) >> 24);
+  CHECK (distinct && !across);
+  for (int i = 0; i < 3; i++)		/* each BO's CPU address is its own */
+    {
+      uint8_t *p = v3d_bo_cpu (dev, dev->files[f].handles[h[i]]);
+      CHECK (p == area + off[i]);
+    }
+  /* a piece that can't be made: refused, nothing half done */
+  grow_fails = 1;
+  struct drm_v3d_create_bo c = { .size = 3000 * 4096 };
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_CREATE_BO, &c) == -V3D_ENOMEM);
+  /* a piece RISC OS gives less than asked: its pages, no more */
+  grow_pages_less = 1097;		/* 2999 pages */
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_CREATE_BO, &c) == -V3D_ENOMEM);	/* 3000 > 2999 */
+  CHECK (dev->seg_base[3] && dev->seg_pages[3] == 2999);
+  grow_pages_less = 0;
+  struct drm_v3d_create_bo small = { .size = 2000 * 4096 };
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_CREATE_BO, &small) == 0 && (small.offset >> 24) == 3);
+  /* bigger than a piece */
+  struct drm_v3d_create_bo big = { .size = 4097 * 4096 };
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_CREATE_BO, &big) == -V3D_ENOMEM);
+  for (int i = 0; i < 3; i++)
+    {
+      struct drm_gem_close g = { .handle = h[i] };
+      ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &g);
+    }
+  struct drm_gem_close g = { .handle = small.handle };
+  ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &g);
+  CHECK (shrinks == 0);			/* a program still has it open */
+  v3d_close (dev, f);
+  CHECK (shrinks == 3 && !dev->seg_base[1] && !dev->seg_base[2] && !dev->seg_base[3]
+	 && dev->seg_base[0] == area);
+  /* made again when needed */
+  f = v3d_open (dev, 5);
+  uint32_t a = bo_new (f, 3000 * 4096, 0), b = bo_new (f, 3000 * 4096, &off[1]);
+  CHECK (grows == 4 && (off[1] >> 24) == 1);
+  (void) a; (void) b;
+  v3d_close (dev, f);
+  teardown ();
+  area_pages = keep;
+}
+
 static void
 test_038_scale (void)
 {
@@ -2477,6 +2611,7 @@ main (void)
   test_030_tables ();
   test_031_present ();
   test_038_scale ();
+  test_039_area ();
   printf ("  present: %u presents, %u rectangles, %u jobs, %u refused\n", pres[0], pres[1], pres[2], pres[3]);
   printf ("%d checks, %d failed\n", checks, failures);
   return failures != 0;

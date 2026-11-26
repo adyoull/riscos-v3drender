@@ -42,9 +42,13 @@ raised for those.
 | `DRM_IOCTL_RISCOS_SYNC_FILE_CLOSE` | RISC OS | for `close (fd)` on a sync file |
 | performance monitors, `SUBMIT_CPU` | not yet | `-EINVAL` |
 
-`V3DRender_Info` r4 is the buffer area's size in bytes (load option
-`Size <MB>` or `V3DRender$Size`, 256 MB by default since 0.09); every BO
-must fit in it. Since 0.35 the area is made when the GPU is first used:
+`V3DRender_Info` r4 is the most the buffer area may grow to, in bytes
+(load option `Size <MB>` or `V3DRender$Size`; 1 GB by default since
+0.39, 256 MB in 0.09-0.38). Since 0.39 the area is made in pieces of 128
+MB as BOs need them (each BO fits in one piece, so a BO can be at most
+128 MB), and pieces other than the first are given back when they are
+empty and no program has the GPU open. `V3DRender$Size` is read at load
+and again at first use. Since 0.35 the area is made when the GPU is first used:
 before that, r4 is the size that will be asked for and r5 (in use) is 0. r8 points to the statistics, `struct v3d_stats` in
 `core/v3d.h` (words, read only, added to at the end only), for tests.
 

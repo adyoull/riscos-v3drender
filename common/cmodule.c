@@ -27,11 +27,13 @@ write0 (const char *s)
   swix_regs (OS_Write0, &r);
 }
 
+/* (V3DRender 0.39) CR LF: OS_NewLine writes LF CR, which caught a
+   parser reading *V3DRender's lines from a file (David Sharp) */
 void
 newline (void)
 {
-  regs r = {{ 0 }};
-  swix_regs (OS_NewLine, &r);
+  regs r = {{ (unsigned) "\r\n" }};
+  swix_regs (OS_Write0, &r);
 }
 
 void

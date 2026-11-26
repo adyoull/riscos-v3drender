@@ -1,3 +1,14 @@
+V3DRender 0.39: kit 41, buffer area
+===================================
+BOFrag (new) loads V3DRender 0.39 from this folder and runs V3DJob's
+test 16: buffers in Mesa's sizes, as David Sharp's BOFrag. 384 MB of
+1 MB + 4 KB buffers (0.38 refused one at about 130 MB, half full), then
+128 MB of mixed sizes, checking none is refused, none crosses from one
+128 MB piece of the area to the next, and the area grew past its first
+piece. It needs about 400 MB of free memory and no other program using
+the GPU; the memory goes back at the end. Please send Results.
+V3DJob in this kit is linked with UnixLib 5.0.3.12.
+
 V3DRender 0.38: kit 40, scaled presents
 =======================================
 Scale (new) loads V3DRender 0.38 from this folder and runs V3DJob's

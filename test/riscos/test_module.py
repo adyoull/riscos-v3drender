@@ -38,9 +38,11 @@ GB = 0x40000000                 # physical page number = address >> 12, as on a 
 checks = failures = 0
 
 
+last_what = [None]
 def check(cond, what):
     global checks, failures
     checks += 1
+    last_what[0] = what
     if not cond:
         failures += 1
         print("FAIL:", what)
@@ -549,7 +551,7 @@ def main():
     check(m.core.get(R["CTL_INT_MSK_CLR"]) not in (None, 0), "interrupts unmasked")
     print("  areas: buffers %d pages at &%08X, page table at physical &%X"
           % (bo_area["pages"], bo_area["base"], pt_pa))
-    check(bo_area["pages"] == 65536, "the buffer area is 256 MB by default (0.09)")
+    check(bo_area["pages"] == 32768, "the buffer area's first piece is 128 MB (0.39)")
     check(pt_pa >= GB and all(pt["claimed"][i] == pt_pa + i * 4096 for i in range(1024)),
           "the page table is above 1 GB and contiguous (0.12)")
     check(m.mem12 and m.mem12[0][0] == 12 | 1 << 9 and m.mem12[0][2] == GB,
@@ -557,7 +559,8 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 38 and out[8] != 0, "version 0.38, statistics in r8")
+    check(out[0] == 39 and out[8] != 0, "version 0.39, statistics in r8")
+    check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
@@ -959,7 +962,7 @@ def main():
     check(area_after("Size=128 NoWFI") == (None, 32768), "Size=128: a 128 MB area")
     check(area_after("", "32") == (None, 8192), "V3DRender$Size 32: a 32 MB area")
     check(area_after("Size 64", "32") == (None, 16384), "the option over the variable")
-    check(area_after("Size 1024") == (None, 65536), "Size 1024 where only 256 MB fits: 256 MB")
+    check(area_after("Size 1024") == (None, 32768), "(0.39) Size 1024: a first piece of 128 MB")
 
     # (0.12) a 1 GB Pi (nothing above 1 GB), and a RISC OS older than 5.29
     for what, setup in (("a 1 GB Pi", lambda m: setattr(m, "high_limit", GB >> 12)),
@@ -1498,10 +1501,10 @@ def test_035_first_use(data):
     check(steps == ["1 checks", "2 map", "3 power", "4 probe", "8 RISC3D", "ready"],
           "(0.35) start-up stops at the probe: %s" % steps)
     out, e = mod.swi(0, {})
-    check(e is None and out[4] == 256 << 20 and out[5] == 0, "(0.35) Info: 256 MB to be asked for, none used")
+    check(e is None and out[4] == 1 << 30 and out[5] == 0, "(0.35) Info: 1 GB to be asked for, none used")
     m.output = ""
     mod.command("V3DRender")
-    check("none yet: taken when a program first uses the GPU (up to 262144)" in m.output
+    check("none yet: taken when a program first uses the GPU (up to 1048576)" in m.output
           and "Page table" not in m.output and "Files open:            0" in m.output
           and "hang" not in m.output and "refused" not in m.output,
           "(0.35) *V3DRender says so:\n%s" % m.output[:600])
@@ -1631,13 +1634,13 @@ def test_030_clamp(data):
     mod = Module(m, data, 0x20010000)
     check(initialise(mod, "NoWFI") is None, "loads")
     bo = [a for a in m.areas.values() if a["name"] == "V3DRender buffers"][0]
-    check(bo["got"] == 256 << 20, "(0.30) the buffer area is the 256 MB asked for (%x)" % bo["got"])
+    check(bo["got"] == 128 << 20, "(0.30) the buffer area's first piece is the 128 MB asked for (%x)" % bo["got"])
     check(m.da_clamps[1] == 0x8000000 and (0, 0xFFFFFFFF, 0) != m.clamp_calls[0]
           and m.clamp_calls[0][1] == 0xFFFFFFFF and m.clamp_calls[-1][1] == 0x8000000,
           "(0.30) the clamp lifted, then put back (%s)" % m.clamp_calls)
     m.output = ""
     mod.command("V3DRender")
-    check("Buffer memory (KB):    262144\n" in m.output.replace("\r", "")
+    check("Buffer memory (KB):    up to 1048576; address space taken now 131072 in 1 piece\n" in m.output.replace("\r", "")
           and "buffers (BOs):" in m.output and "of 1023 (grows to 65535)" in m.output,
           "(0.30) *V3DRender: the area and the BO table")
     mod.finalise(0)
@@ -1654,12 +1657,78 @@ def test_030_clamp(data):
     check(initialise(mod, "NoWFI") is None, "loads with a 64 MB clamp")
     m.output = ""
     mod.command("V3DRender")
-    check("Buffer memory (KB):    65536 (asked for 262144: RISC OS gave less)" in m.output,
+    check("Buffer memory (KB):    up to 1048576; address space taken now 65536 in 1 piece (RISC OS gave less than the 131072 asked for)" in m.output,
           "(0.30) *V3DRender says the area is smaller than asked (%s)"
           % [l for l in m.output.splitlines() if "Buffer memory" in l])
     o, e = mod.swi(0, {})
-    check(e is None and o[4] == 64 << 20, "(0.30) Info r4: the real area size")
+    check(e is None and o[4] == 1 << 30, "(0.39) Info r4: the most it may grow to")
     mod.finalise(0)
+
+
+def test_039_grow(data):
+    """(0.39) the buffer area grows in 128 MB pieces as BOs need them, up
+    to V3DRender$Size (read again at first use); BOs never cross pieces;
+    empty pieces go back when no program has the GPU open; and the
+    alignment that no longer strands space"""
+    m = Pi4()
+    mod = Module(m, data, 0x20010000)
+    check(initialise(mod, "NoWFI Piece 16", early=False) is None, "(0.39) loads")
+    m.vars = {"V3DRender$Size": "48"}          # set after load, before first use
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    check(e is None, "(0.39) first use")
+    o, e = mod.swi(0, {})
+    check(o[4] == 48 << 20, "(0.39) V3DRender$Size read at first use: %d MB" % (o[4] >> 20))
+    names = sorted(a["name"] for a in m.areas.values() if a["name"].startswith("V3DRender buffers"))
+    check(names == ["V3DRender buffers"], "(0.39) one piece to start: %s" % names)
+    A = SCRATCH + 0x8000
+
+    def ioctl(req, payload):
+        m.uc.mem_write(A, payload)
+        out, e = mod.swi(3, {0: f, 1: req, 2: A})
+        res = out[0] - (1 << 32) if out[0] & 0x80000000 else out[0]
+        return res, bytes(m.uc.mem_read(A, len(payload)))
+
+    handles = []
+    offsets = []
+    for i in range(3):                          # 3 x 12 MB: a 16 MB piece each
+        ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 12 << 20, 0, 0, 0))
+        _, _, h, off = struct.unpack("<IIII", b)
+        check(ret == 0, "(0.39) a 12 MB BO (%d): %d" % (i, ret))
+        handles.append(h)
+        offsets.append(off)
+    pieces = [o >> 24 for o in offsets]
+    check(sorted(pieces) == [0, 1, 2] and all((o >> 24) == ((o + (12 << 20) - 1) >> 24) for o in offsets),
+          "(0.39) each in its own piece, none across: %s" % [hex(o) for o in offsets])
+    names = sorted(a["name"] for a in m.areas.values() if a["name"].startswith("V3DRender buffers"))
+    check(names == ["V3DRender buffers", "V3DRender buffers 2", "V3DRender buffers 3"],
+          "(0.39) pieces made as needed: %s" % names)
+    ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 12 << 20, 0, 0, 0))
+    check(ret != 0, "(0.39) a fourth: refused, the area is at its 48 MB")
+    ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 20 << 20, 0, 0, 0))
+    check(ret != 0, "(0.39) a BO bigger than a piece: refused")
+    # a BO's CPU address is in its piece
+    ret, b = ioctl(R["IOCTL_MMAP_BO"], struct.pack("<IIQ", handles[1], 0, 0))
+    addr = struct.unpack("<IIQ", b)[2]
+    p2 = [a for a in m.areas.values() if a["name"] == "V3DRender buffers 2"][0]
+    check(ret == 0 and p2["base"] <= addr < p2["base"] + (16 << 20), "(0.39) MMAP_BO: in its piece")
+    m.output = ""
+    mod.command("V3DRender")
+    txt = m.output.replace("\r", "")
+    check("up to 49152; address space taken now 49152 in 3 pieces (2 added as buffers needed them, 0 given back)" in txt,
+          "(0.39) *V3DRender: the pieces: %s" % [l for l in txt.splitlines() if "Buffer memory" in l])
+    check("    file " in txt and ": 36864 KB" in txt, "(0.39) *V3DRender: each file's buffers: %s"
+          % [l for l in txt.splitlines() if l.startswith("    file")])
+    check("\n\r" not in m.output and "\r\n" in m.output, "(0.39) lines end CR LF")
+    for h in handles:
+        ioctl(R["IOCTL_GEM_CLOSE"], struct.pack("<II", h, 0))
+    names = sorted(a["name"] for a in m.areas.values() if a["name"].startswith("V3DRender buffers"))
+    check(len(names) == 3, "(0.39) pieces kept while a program has the GPU open")
+    mod.swi(2, {0: f})
+    names = sorted(a["name"] for a in m.areas.values() if a["name"].startswith("V3DRender buffers"))
+    check(names == ["V3DRender buffers"], "(0.39) empty pieces given back with the last program: %s" % names)
+    mod.finalise(0)
+    check(not [a for a in m.areas.values() if a["name"].startswith("V3DRender")], "(0.39) all gone at the end")
 
 
 def test_027_log_and_options(data):
@@ -1674,12 +1743,12 @@ def test_027_log_and_options(data):
             "7 interrupt", "8 RISC3D", "ready"]
     check(err is None and [l for l in lines if l in want] == want,
           "(0.27) every step in the log: %s" % lines)
-    check(any(l.startswith("options: NoWFI Early Size 256 MB; 2048 MB of RAM") for l in lines),
+    check(any(l.startswith("options: NoWFI Early Size 1024 MB; 2048 MB of RAM") for l in lines),
           "(0.27) the options and RAM in the log")
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.38: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.39: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])
@@ -1723,7 +1792,7 @@ def test_027_log_and_options(data):
     mod = Module(m, data, 0x20010000)
     err = initialise(mod, "")
     lines = [l.split(": ", 1)[1] for l in m.files.get("RAM::RamDisc0.$.Boot", b"").decode("latin-1").splitlines()]
-    check(err is None and any(l.startswith("options: NoIRQ NoRISC3D LowMem Size 256 MB") for l in lines)
+    check(err is None and any(l.startswith("options: NoIRQ NoRISC3D LowMem Size 1024 MB") for l in lines)
           and m.vector is None and not getattr(m, "risc3d", None),
           "(0.33) V3DRender$Options used with no command tail: %s" % lines[:3])
     mod.finalise(0)
@@ -1804,8 +1873,9 @@ try:
     test_035_first_use(open(sys.argv[1], "rb").read())
     test_036_closedown(open(sys.argv[1], "rb").read())
     test_038_scale(open(sys.argv[1], "rb").read())
+    test_039_grow(open(sys.argv[1], "rb").read())
 except (EmuError, UcError) as e:
     failures += 1
-    print("FAIL:", e)
+    print("FAIL:", e, "(after:", last_what[0], ")")
 print("%d checks, %d failed" % (checks, failures))
 sys.exit(1 if failures else 0)

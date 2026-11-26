@@ -315,6 +315,11 @@ v3d_service (struct v3d_dev *v3d)
       v3d_pool_trim (v3d, v3d_programs_open (v3d) ? v3d->pool_max : 0);
     }
 
+  /* (0.39) segments emptied by jobs released after the last program
+     went */
+  if (v3d->seg_shift && !v3d->no_page_ops && !v3d_programs_open (v3d))
+    v3d_area_shrink (v3d);
+
   /* keep the binner's overflow memory topped up */
   while (!v3d->no_page_ops && v3d->noverflow_pool < V3D_OVERFLOW_POOL / 2)
     {
@@ -324,6 +329,18 @@ v3d_service (struct v3d_dev *v3d)
       v3d->bos[bo].overflow = 1;
       s = plat_irq_off ();
       v3d->overflow_pool[v3d->noverflow_pool++] = (uint16_t) bo;
+      plat_irq_restore (s);
+    }
+  /* (0.39) a bin job that found the pool empty is still waiting */
+  if (v3d->oom_waiting && v3d->noverflow_pool)
+    {
+      s = plat_irq_off ();
+      if (v3d->oom_waiting && v3d->active[V3D_BIN])
+	{
+	  v3d->stats.overflow_late++;
+	  v3d_overflow_supply (v3d);
+	}
+      v3d->oom_waiting = 0;
       plat_irq_restore (s);
     }
 

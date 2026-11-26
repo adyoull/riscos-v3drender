@@ -62,7 +62,8 @@
 struct pi4
 {
   volatile uint32_t *v3d, *pm;		/* permanent mappings */
-  struct pmp bo, pt;
+  struct pmp seg[V3D_MAX_SEGS], pt;	/* (0.39) the BO area's segments */
+  uint32_t seg_shift;
 };
 static struct pi4 pi4;
 
@@ -591,10 +592,20 @@ high_run (uint32_t pages, uint32_t align_log2)
   return find_run (pages, align_log2, HIGH_FROM);
 }
 
+/* (0.39) the segment holding the area's page p, and p's index in it */
+static struct pmp *
+seg_of (uint32_t *p)
+{
+  uint32_t s = *p >> pi4.seg_shift;
+  *p &= (1u << pi4.seg_shift) - 1;
+  return &pi4.seg[s];
+}
+
 int
 plat_pages_claim (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached)
 {
   (void) v3d;
+  struct pmp *bo = seg_of (&first);	/* (a BO never crosses segments) */
   uint32_t ap = PAGE_AP_USER_RW | (cached ? PAGE_CACHED_REQ : 0);
   uint32_t done = 0, run = n, least = n < HIGH_MIN_RUN ? n : HIGH_MIN_RUN;
   while (done < n && run >= least && run)
@@ -613,7 +624,7 @@ plat_pages_claim (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached)
       if (page == DA_RELEASE && align > 12)
 	page = high_run (run, 12);
       if (page == DA_RELEASE
-	  || pmp_claim_map (&pi4.bo, first + done, run, page, ap))
+	  || pmp_claim_map (bo, first + done, run, page, ap))
 	{
 	  run /= 2;				/* (a failed claim released its own) */
 	  continue;
@@ -622,10 +633,10 @@ plat_pages_claim (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached)
     }
   if (done < n)
     {
-      if (pmp_claim_map (&pi4.bo, first + done, n - done, DA_RELEASE, ap))
+      if (pmp_claim_map (bo, first + done, n - done, DA_RELEASE, ap))
 	{
 	  if (done)
-	    pmp_unmap_release (&pi4.bo, first, done);
+	    pmp_unmap_release (bo, first, done);
 	  return -1;
 	}
     }
@@ -741,41 +752,104 @@ void
 plat_pages_release (struct v3d_dev *v3d, uint32_t first, uint32_t n)
 {
   (void) v3d;
-  pmp_unmap_release (&pi4.bo, first, n);
+  while (n)				/* (0.39) maybe across segments */
+    {
+      uint32_t p = first, room = (1u << pi4.seg_shift) - (first & ((1u << pi4.seg_shift) - 1));
+      uint32_t k = n < room ? n : room;
+      struct pmp *a = seg_of (&p);
+      pmp_unmap_release (a, p, k);
+      first += k;
+      n -= k;
+    }
 }
 
 uint64_t
 plat_page_pa (struct v3d_dev *v3d, uint32_t page)
 {
   (void) v3d;
-  return pmp_pa (&pi4.bo, page);
+  struct pmp *a = seg_of (&page);
+  return a->area ? pmp_pa (a, page) : 0;
 }
 
-ERROR_BLOCK (err_pt, 0x823E09, "There isn't 4 MB of contiguous memory for the GPU's page table");
-
-/* The BO area (0.09): pi4_area_mb (the Size load option or
-   V3DRender$Size, 256 MB if neither), halved down to 16 MB while the
-   address space can't take it. Only address space: pages are claimed
-   for BOs as they are made. The page table: 4 MB contiguous (OS_Memory
-   12), and a scratch page. */
-oserror *
-pi4_memory (struct v3d_dev *v3d)
+/* (0.39) RISC OS 5.30 clamps areas with a given maximum to 128 MB
+   unless something (DAClamp, !MesaLibs' !Boot) has lifted it. Lift it
+   just for our area, and put back what it was */
+static oserror *
+seg_create (uint32_t s, uint32_t pages)
 {
-  oserror *e = 0;
-  /* (0.30) RISC OS 5.30 clamps areas with a given maximum to 128 MB
-     unless something (DAClamp, !MesaLibs' !Boot) has lifted it. Lift it
-     just for this area, and put back what it was */
+  /* (a name made here: the module isn't relocated, so no table of
+     pointers; RISC OS copies the name) */
+  char name[24] = "V3DRender buffers";
+  if (s)
+    {
+      uint32_t k = 17, n = s + 1;
+      name[k++] = ' ';
+      if (n >= 10)
+	name[k++] = (char) ('0' + n / 10);
+      name[k++] = (char) ('0' + n % 10);
+      name[k] = 0;
+    }
   regs c = {{ 8, 0, 0xFFFFFFFF, 0 }};
   int lifted = !swix_regs (OS_DynamicArea, &c);
-  for (uint32_t mb = pi4_area_mb; mb >= 16; mb /= 2)
-    if (!(e = pmp_create (&pi4.bo, "V3DRender buffers", mb * 256)))
-      break;
+  oserror *e = pmp_create (&pi4.seg[s], name, pages);
   if (lifted)
     {
       regs back = {{ 8, 0, c.r[2], 0 }};
       swix_regs (OS_DynamicArea, &back);
     }
-  pi4_area_clamp = lifted ? c.r[2] : 0;
+  if (lifted && !pi4_area_clamp)
+    pi4_area_clamp = c.r[2];
+  return e;
+}
+
+int
+plat_area_grow (struct v3d_dev *v3d, uint32_t s)
+{
+  uint32_t lo = s << pi4.seg_shift, pages = 1u << pi4.seg_shift;
+  if (s >= V3D_MAX_SEGS || lo >= v3d->area_pages || pi4.seg[s].area)
+    return -1;
+  if (pages > v3d->area_pages - lo)
+    pages = v3d->area_pages - lo;
+  if (seg_create (s, pages))
+    return -1;
+  v3d->seg_base[s] = pi4.seg[s].base;
+  v3d->seg_pages[s] = pi4.seg[s].pages;
+  return 0;
+}
+
+void
+plat_area_shrink (struct v3d_dev *v3d, uint32_t s)
+{
+  (void) v3d;
+  if (s && s < V3D_MAX_SEGS)
+    pmp_remove (&pi4.seg[s]);
+}
+
+ERROR_BLOCK (err_pt, 0x823E09, "There isn't 4 MB of contiguous memory for the GPU's page table");
+
+/* The BO area (0.09): pi4_area_mb (the Size load option or
+   V3DRender$Size), only address space: pages are claimed for BOs as
+   they are made. (0.39) Made in segments of 128 MB (or the whole size,
+   if less), the first at first use and the rest as BOs need them (they
+   go back when empty with no program using the GPU), so the size is now
+   the most it may grow to: 1 GB unless set. The first segment is
+   halved down to 16 MB while the address space can't take it. The page
+   table: 4 MB contiguous (OS_Memory 12), and a scratch page. */
+oserror *
+pi4_memory (struct v3d_dev *v3d)
+{
+  oserror *e = 0;
+  uint32_t total = pi4_area_mb * 256, shift = 15;	/* 128 MB */
+  while (shift > 12 && pi4_piece_mb && (pi4_piece_mb << 8) < (1u << shift))
+    shift--;				/* (the Piece option: smaller) */
+  while (shift > 12 && (1u << (shift - 1)) >= total)
+    shift--;
+  pi4.seg_shift = shift;
+  pi4_area_clamp = 0;
+  uint32_t first = total < (1u << shift) ? total : 1u << shift;
+  for (uint32_t pages = first; pages >= 4096; pages /= 2)
+    if (!(e = seg_create (0, pages)))
+      break;
   if (e)
     return e;
   e = pmp_create (&pi4.pt, "V3DRender page table", 1025);
@@ -799,8 +873,19 @@ pi4_memory (struct v3d_dev *v3d)
   /* (OS_Memory 12 promised contiguous pages: check it) */
   if (pmp_pa (&pi4.pt, 1023) != v3d->pt_pa + 1023 * 4096)
     return ERR (err_pt);
-  v3d->area = pi4.bo.base;
-  v3d->area_pages = pi4.bo.pages;
+  v3d->area = pi4.seg[0].base;
+  v3d->area_pages = total;
+  v3d->seg_shift = shift;
+  v3d->nsegs = (total + (1u << shift) - 1) >> shift;
+  if (v3d->nsegs > V3D_MAX_SEGS)
+    {
+      v3d->nsegs = V3D_MAX_SEGS;
+      v3d->area_pages = V3D_MAX_SEGS << shift;
+    }
+  for (uint32_t i = 0; i < V3D_MAX_SEGS; i++)
+    v3d->seg_base[i] = 0, v3d->seg_pages[i] = 0;
+  v3d->seg_base[0] = pi4.seg[0].base;
+  v3d->seg_pages[0] = pi4.seg[0].pages;
   return 0;
 }
 
@@ -810,7 +895,21 @@ pi4_memory_free (void)
   if (pi4.pt.area)
     pmp_unmap_release (&pi4.pt, 0, 1025);
   pmp_remove (&pi4.pt);
-  pmp_remove (&pi4.bo);
+  for (uint32_t i = 0; i < V3D_MAX_SEGS; i++)
+    pmp_remove (&pi4.seg[i]);
+}
+
+/* (0.39) the area's segments made, and their address space (KB) */
+uint32_t
+pi4_area_made (uint32_t *kb)
+{
+  uint32_t n = 0, k = 0;
+  for (uint32_t i = 0; i < V3D_MAX_SEGS; i++)
+    if (pi4.seg[i].area)
+      n++, k += pi4.seg[i].pages * 4;
+  if (kb)
+    *kb = k;
+  return n;
 }
 
 /* ---- the rest of v3d_plat.h ---- */
@@ -868,7 +967,8 @@ plat_irq_restore (unsigned cpsr)
 /* Waits for an interrupt (the GPU's, or the 100 Hz timer's) with
    interrupts on. */
 int pi4_no_wfi;
-uint32_t pi4_area_mb = 256;
+uint32_t pi4_area_mb = 1024;
+uint32_t pi4_piece_mb;			/* (0.39) Piece <MB>, 0: 128 */
 uint32_t pi4_area_clamp;		/* (0.30) the clamp RISC OS had (put back) */
 
 /* where the page table is (for *V3DRender) */

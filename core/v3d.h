@@ -72,7 +72,8 @@ enum v3d_bank { V3D_BANK_HUB, V3D_BANK_CORE0, V3D_BANK_SMS, V3D_BANK_BRIDGE, V3D
 #define V3D_MAX_SYNC_FILES 256
 #define V3D_OVERFLOW_BYTES (256u * 1024)	/* as Linux */
 #define V3D_OVERFLOW_POOL 16
-#define V3D_JOB_OVERFLOWS 8
+#define V3D_MAX_SEGS 16		/* (0.39) the area's segments */
+#define V3D_JOB_OVERFLOWS 32		/* (0.39) 8 MB; was 8 (2 MB) */
 #define V3D_TIMEOUT_CS 50		/* as Linux's 500 ms */
 /* (0.10) Linux lets a job that keeps moving (its list address changes)
    run for ever; a list or shader that loops would never be reset. A job
@@ -175,6 +176,10 @@ struct v3d_stats
      the last one refused */
   uint32_t bo_refused, refused_handles, refused_table, refused_space,
     refused_memory, refused_last_bytes;
+  /* (0.39) overflow memory a waiting bin job got late (after the pool
+     was topped up); the area's segments made after the first, and given
+     back */
+  uint32_t overflow_late, segs_grown, segs_shrunk, pad3;
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -200,7 +205,16 @@ struct v3d_dev
   uint64_t pt_pa;
   uint64_t scratch_pa;			/* a page for illegal addresses */
   uint32_t area_pages;			/* BO pages the area can hold */
-  uint8_t *area;			/* CPU address of page 0 */
+  uint8_t *area;			/* CPU address of page 0 (seg_shift 0) */
+  /* (0.39) The area in segments, made as BOs need them (plat_area_grow)
+     and given back when empty with no program using the GPU
+     (plat_area_shrink): segment s holds pages s << seg_shift on, for
+     seg_pages[s] pages, at CPU address seg_base[s] (0: not made). A BO
+     never crosses from one to the next. seg_shift 0: one segment, made,
+     at `area`, of area_pages. */
+  uint32_t seg_shift, nsegs;
+  uint8_t *seg_base[V3D_MAX_SEGS];
+  uint32_t seg_pages[V3D_MAX_SEGS];
 
   /* from the hardware */
   int rev, cores, va_width, pa_width;
@@ -236,6 +250,7 @@ struct v3d_dev
      stay pooled, the binner's memory isn't topped up, and page_work_due
      asks the platform to call v3d_service again from somewhere safe. */
   int no_page_ops, page_work_due;
+  volatile int oom_waiting;		/* (0.39) the binner waits for overflow memory */
   uint16_t overflow_pool[V3D_OVERFLOW_POOL];
   volatile uint32_t noverflow_pool;
 
@@ -358,6 +373,7 @@ int64_t v3d_now_ns (void);
 /* v3d_bo.c: buffers */
 int v3d_bo_create (struct v3d_dev *v3d, uint32_t bytes, int *bo_out);
 int v3d_bo_create_cached (struct v3d_dev *v3d, uint32_t bytes, int cached, int *bo_out);
+uint32_t v3d_bo_align (uint32_t n);
 int v3d_bo_import (struct v3d_dev *v3d, uintptr_t cpu, uint32_t bytes, int *bo_out);
 int v3d_bo_import_phys (struct v3d_dev *v3d, uint64_t pa, uint32_t bytes, int *bo_out);
 
@@ -449,11 +465,21 @@ int v3d_bo_init (struct v3d_dev *v3d);
 void v3d_bo_fini (struct v3d_dev *v3d);
 static inline uint32_t v3d_bo_offset (struct v3d_dev *v3d, int bo)
 { return v3d->bos[bo].first << V3D_MMU_PAGE_SHIFT; }
+/* (0.39) the CPU address of the area's page p (0 if its segment isn't made) */
+static inline uint8_t *v3d_page_cpu (struct v3d_dev *v3d, uint32_t p)
+{
+  if (!v3d->seg_shift)
+    return v3d->area + ((uintptr_t) p << V3D_MMU_PAGE_SHIFT);
+  uint8_t *b = v3d->seg_base[p >> v3d->seg_shift];
+  return b ? b + ((uintptr_t) (p & ((1u << v3d->seg_shift) - 1)) << V3D_MMU_PAGE_SHIFT) : 0;
+}
 static inline void *v3d_bo_cpu (struct v3d_dev *v3d, int bo)
 {
   return v3d->bos[bo].imported ? (void *) v3d->bos[bo].cpu
-    : v3d->area + (v3d->bos[bo].first << V3D_MMU_PAGE_SHIFT);
+    : v3d_page_cpu (v3d, v3d->bos[bo].first);
 }
+void v3d_area_shrink (struct v3d_dev *v3d);	/* (0.39) empty segments back */
+uint32_t v3d_area_made_pages (struct v3d_dev *v3d);	/* (0.39) in made segments */
 
 /* v3d_ioctl.c: the request interface */
 int v3d_init (struct v3d_dev *v3d);	/* after the platform's power-on */

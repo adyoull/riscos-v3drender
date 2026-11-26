@@ -41,7 +41,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 38		/* 0.38 */
+#define VERSION 39		/* 0.39 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -188,7 +188,14 @@ irq_c (void)
 	callback_pending = 1;
     }
   if (dev && inited)
-    v3d_irq (dev);
+    {
+      v3d_irq (dev);
+      /* (0.39) the binner took overflow memory: top the pool up from a
+	 callback, not at the next SWI (David Sharp's resets in Doom 3's
+	 level loads, when the program makes no calls for a while) */
+      if (dev->page_work_due)
+	v3d_later ();
+    }
   if (hal_irqclear)
     call_hal (IRQ_DEVICE, hal_irqclear, hal_sb);
 }
@@ -354,7 +361,7 @@ hardware_text (char *buf, uint32_t size, uint32_t *need)
       tdec (&t, dev->pool_pages * 4);
       tput (&t, " KB kept for reuse");
     }
-  tput (&t, ", of ");
+  tput (&t, ", of up to ");
   tdec (&t, dev->area_pages / 256);
   tput (&t, " MB\n");
 memory_done:
@@ -988,6 +995,34 @@ mod_init (const char *tail, int instance, void *pw)
   return e;
 }
 
+/* (0.39) the area's size: the Size option, else V3DRender$Size, else
+   1 GB; read at load and again at first use (when the area is made), so
+   it can be set until a program first uses the GPU. Only address space,
+   and now taken in pieces as BOs need it. */
+static int size_option;
+
+static void
+area_size (void)
+{
+  if (!size_option)
+    {
+      char buf[16];
+      pi4_area_mb = 0;
+      regs r = {{ (unsigned) "V3DRender$Size", (unsigned) buf, sizeof buf - 1, 0, 0 }};
+      if (!swix_regs (OS_ReadVarVal, &r))
+	{
+	  buf[r.r[2] < sizeof buf ? r.r[2] : sizeof buf - 1] = 0;
+	  pi4_area_mb = parse_dec (buf);
+	}
+    }
+  if (!pi4_area_mb)
+    pi4_area_mb = 1024;
+  if (pi4_area_mb < 16)
+    pi4_area_mb = 16;
+  if (pi4_area_mb > 2048)
+    pi4_area_mb = 2048;
+}
+
 static oserror *
 init (const char *tail, void *pw)
 {
@@ -1024,6 +1059,7 @@ init (const char *tail, void *pw)
   logged_once = 0;
   log_path[0] = 0;
   pi4_area_mb = 0;
+  pi4_piece_mb = 0;
   twod_wanted = TWOD_OFF;
   for (const char *t = tail; t && *t >= ' ';)
     {
@@ -1041,6 +1077,13 @@ init (const char *tail, void *pw)
 	pi4_low_mem = 1;
       else if (word_is (t, "early"))
 	early = 1;			/* (0.35) memory at load, as before */
+      else if (word_is (t, "piece"))	/* (0.39) Piece <MB>: the area's pieces (16-128) */
+	{
+	  t += 5;
+	  while (*t == ' ' || *t == '=')
+	    t++;
+	  pi4_piece_mb = parse_dec (t);
+	}
       else if (word_is (t, "freeonly"))
 	pi4_free_only = 1;		/* (0.35) never move another module's pages */
       else if (t[0] == '2' && (t[1] | 32) == 'd')
@@ -1076,16 +1119,8 @@ init (const char *tail, void *pw)
       else
 	log_path[0] = 0;
     }
-  if (!pi4_area_mb)
-    {
-      char buf[16];
-      regs r = {{ (unsigned) "V3DRender$Size", (unsigned) buf, sizeof buf - 1, 0, 0 }};
-      if (!swix_regs (OS_ReadVarVal, &r))
-	{
-	  buf[r.r[2] < sizeof buf ? r.r[2] : sizeof buf - 1] = 0;
-	  pi4_area_mb = parse_dec (buf);
-	}
-    }
+  size_option = pi4_area_mb != 0;
+  area_size ();
   if (!twod_wanted)
     {
       /* (0.17) V3DRender$2D: on, async or off */
@@ -1098,12 +1133,6 @@ init (const char *tail, void *pw)
 	    : (buf[0] | 32) == 'o' && (buf[1] | 32) == 'n' ? TWOD_ON : TWOD_OFF;
 	}
     }
-  if (!pi4_area_mb)
-    pi4_area_mb = 256;
-  if (pi4_area_mb < 16)
-    pi4_area_mb = 16;
-  if (pi4_area_mb > 2048)
-    pi4_area_mb = 2048;
 
   step ("1 checks");
   if (log_path[0])
@@ -1194,6 +1223,7 @@ gpu_up (void)
   if (!dev)
     return ERR (err_nogpu);
   step ("5 memory");
+  area_size ();				/* (0.39) as it is now */
   oserror *e = pi4_memory (dev);
   if (e)
     goto fail;
@@ -1264,6 +1294,37 @@ fail:
 }
 
 /* ---- *commands ---- */
+
+/* (0.39) a file's owner for *V3DRender: the Wimp task's name, if it is
+   still running */
+static void
+write_task (uint32_t task)
+{
+  if (!task)
+    {
+      write0 ("not a Wimp task");
+      return;
+    }
+  regs r = {{ task }};
+  if (!swix_regs (0x42680, &r) && r.r[0])	/* TaskManager_TaskNameFromHandle */
+    {
+      char name[40];
+      const char *n = (const char *) r.r[0];
+      uint32_t i = 0;
+      while (i < sizeof name - 1 && n[i] >= ' ')
+	{
+	  name[i] = n[i];
+	  i++;
+	}
+      name[i] = 0;
+      write0 (name);
+      return;
+    }
+  write0 ("task &");
+  write_hex8 (task);
+  write0 (", no longer running");
+}
+
 
 static void
 line (const char *label, uint32_t v)
@@ -1553,14 +1614,33 @@ mod_command (int index, const char *tail, int argc)
       newline ();
       goto memory_done;
     }
-  write_dec (dev->area_pages * 4);
-  if (dev->area_pages < pi4_area_mb * 256)	/* (0.30) */
-    {
-      write0 (" (asked for ");
-      write_dec (pi4_area_mb * 1024);
-      write0 (": RISC OS gave less)");
-    }
-  newline ();
+  /* (0.39) the area grows in pieces as buffers need it */
+  {
+    uint32_t kb, pieces = pi4_area_made (&kb);
+    write0 ("up to ");
+    write_dec (dev->area_pages * 4);
+    write0 ("; address space taken now ");
+    write_dec (kb);
+    write0 (" in ");
+    write_dec (pieces);
+    write0 (pieces == 1 ? " piece" : " pieces");
+    if (dev->seg_shift && dev->seg_base[0] && dev->seg_pages[0] < (1u << dev->seg_shift)
+	&& dev->seg_pages[0] < dev->area_pages)
+      {
+	write0 (" (RISC OS gave less than the ");
+	write_dec ((dev->area_pages < (1u << dev->seg_shift) ? dev->area_pages : 1u << dev->seg_shift) * 4);
+	write0 (" asked for)");
+      }
+    if (dev->stats.segs_grown)
+      {
+	write0 (" (");
+	write_dec (dev->stats.segs_grown);
+	write0(" added as buffers needed them, ");
+	write_dec (dev->stats.segs_shrunk);
+	write0(" given back)");
+      }
+    newline ();
+  }
   /* (0.30) the BO table, and buffers refused */
   write0 ("  buffers (BOs):       ");
   {
@@ -1590,7 +1670,34 @@ mod_command (int index, const char *tail, int argc)
       write0 (" bytes");
       newline ();
     }
+  /* (0.39) whose: a program that ended without closing the GPU (one
+     that isn't a Wimp task, or that died) keeps its buffers until
+     *V3DReset all or a restart, so "in use" counts them (David Sharp) */
   line ("  in use (KB):         ", dev->pages_used * 4);
+  for (int f = 0; f < V3D_MAX_FILES; f++)
+    {
+      struct v3d_file *file = &dev->files[f];
+      if (!file->used)
+	continue;
+      uint32_t pages = 0;
+      for (uint32_t h = 1; h < file->nhandles; h++)
+	if (file->handles[h] && !dev->bos[file->handles[h]].imported)
+	  pages += dev->bos[file->handles[h]].npages;
+      write0 ("    file ");
+      write_dec ((unsigned) f);
+      if (v3d_internal_file (dev, f))
+	write0 (f == dev->present.file ? " (PRESENT's own)" : " (desktop 2D's own)");
+      else
+	{
+	  write0 (" (");
+	  write_task (file->owner);
+	  write0 (")");
+	}
+      write0 (": ");
+      write_dec (pages * 4);
+      write0 (" KB");
+      newline ();
+    }
   /* (0.25) freed BOs' pages kept for the next */
   write0 ("  kept for reuse (KB): ");
   write_dec (dev->pool_pages * 4);
@@ -1640,6 +1747,7 @@ memory_done:;
   line ("  with nothing to do:  ", s->irqs_empty);
   line ("Binner overflows:      ", s->overflows);
   line ("  with no memory left: ", s->overflow_misses);
+  line ("  given late:          ", s->overflow_late);	/* (0.39) */
   line ("Timeouts:              ", s->timeouts);
   line ("Resets:                ", s->resets);
   line ("  jobs run again after:", s->requeued);

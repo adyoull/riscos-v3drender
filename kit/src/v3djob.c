@@ -1578,16 +1578,72 @@ test_scale_time (void)
   bo_free (&dst);
 }
 
+/* Test 16 (0.39): buffers in Mesa's sizes, as David Sharp's BOFrag.
+   Mesa asks for many buffers of 2^k + 1 pages (1 MB + 4 KB): 0.13-0.38
+   aligned each of 16 pages or more to 16 or 256 pages, so each left a
+   gap only smaller ones could use, and the 256 MB area refused a 1 MB +
+   4 KB buffer half full. 0.39 aligns only where little is wasted, and
+   the area grows in 128 MB pieces (up to 1 GB by default). */
+static uint32_t frag_h[2048], frag_off[2048];
+
+static void
+test_frag (void)
+{
+  static const uint32_t mixed[] = { 257, 129, 65, 33, 17, 9, 5, 3, 2, 1, 513, 1025 };
+  for (int pass = 0; pass < 2; pass++)
+    {
+      uint32_t target = pass ? 128u << 20 : 384u << 20, bytes = 0, n = 0, across = 0;
+      int refused = 0;
+      unsigned t0 = now_cs ();
+      while (bytes < target && n < 2048)
+	{
+	  uint32_t size = (pass ? mixed[n % 12] : 257) * 4096;
+	  struct drm_v3d_create_bo c = { .size = size };
+	  int r = ioctl_ (DRM_IOCTL_V3D_CREATE_BO, &c);
+	  if (r)
+	    {
+	      refused = r;
+	      break;
+	    }
+	  frag_h[n] = c.handle;
+	  frag_off[n] = c.offset;
+	  across += (c.offset >> 27) != ((c.offset + size - 1) >> 27);
+	  n++;
+	  bytes += size;
+	}
+      unsigned pieces = 0;
+      uint32_t seen = 0;
+      for (uint32_t i = 0; i < n; i++)
+	if (!(seen & 1u << (frag_off[i] >> 27)))
+	  seen |= 1u << (frag_off[i] >> 27), pieces++;
+      printf ("    %s: %u buffers, %u MB, in %u piece%s of the area, %u cs%s\n",
+	      pass ? "mixed sizes, 4 KB to 4 MB" : "1 MB + 4 KB each", n, bytes >> 20,
+	      pieces, pieces == 1 ? "" : "s", now_cs () - t0, refused ? " (then refused)" : "");
+      check (!refused && bytes >= target, pass ? "128 MB of mixed sizes, none refused"
+	     : "384 MB of 1 MB + 4 KB buffers, none refused (0.38: refused at about 130 MB)");
+      check (!across, "no buffer crosses from one 128 MB piece to the next");
+      if (!pass)
+	check (pieces >= 3, "the area grew past its first 128 MB piece");
+      for (uint32_t i = 0; i < n; i++)
+	{
+	  struct drm_gem_close g = { .handle = frag_h[i] };
+	  ioctl_ (DRM_IOCTL_GEM_CLOSE, &g);
+	}
+    }
+}
+
 int
 main (int argc, char **argv)
 {
-  int hang = 0, scale = 0;
+  int hang = 0, scale = 0, frag = 0;
   const char *replay = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
       hang = 1;
     else if (!strcmp (argv[i], "scale"))
       scale = 1;			/* (0.38) test 14 only */
+    else if (!strcmp (argv[i], "frag"))
+      frag = 1;				/* (0.39) test 16 only */
     else if (!strcmp (argv[i], "replay") && i + 1 < argc)
       replay = argv[++i];
     else if (!strcmp (argv[i], "show"))
@@ -1616,6 +1672,23 @@ main (int argc, char **argv)
   struct drm_syncobj_create sc = { 0, 0 };
   ioctl_ (DRM_IOCTL_SYNCOBJ_CREATE, &sc);
   sync = sc.handle;
+
+  if (frag)
+    {
+      printf ("\n16. Buffers in Mesa's sizes (0.39): the area fills, and grows\n");
+      test_frag ();
+      uint32_t const *st = stats ();
+      check (st[ST_IRQS_EMPTY] == empty0 && st[ST_MMU_ERRORS] == mmu0,
+	     "no stray interrupts and no MMU errors in all that");
+      struct drm_syncobj_destroy sd = { sync, 0 };
+      ioctl_ (DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
+      sys_close (file);
+      printf (fails ? "\n%d failed.\n" : "\nAll passed.\n", fails);
+      if (results)
+	fclose (results);
+      status ();
+      return fails != 0;
+    }
 
   if (scale)
     {

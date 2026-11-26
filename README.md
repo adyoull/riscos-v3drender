@@ -6,7 +6,7 @@ runs in the program and sends its work to V3DRender, as it sends it to
 Linux's v3d driver through a DRM device. RISC3D lists V3DRender as the
 machine's 3D driver.
 
-**Version 0.38, 26 November 2026.** Tested on a Raspberry Pi 4 under native
+**Version 0.39, 26 November 2026.** Tested on a Raspberry Pi 4 under native
 RISC OS 5:
 
 - Mesa's v3d driver (Mesa 26.1.6, through riscos-mesa) draws with it:
@@ -87,10 +87,11 @@ OS when there is one; the RISC OS layer here is the Pi 4's.
 
 ## What the driver does
 
-- **Buffers (BOs)** live in one physical memory pool, "V3DRender buffers"
-  (up to 1 GB of address space). A BO's GPU address is its offset in the
-  pool, and programs reach it at the same offset, so `MMAP_BO` gives its
-  address directly. Pages are claimed from RISC OS as needed, locked, and
+- **Buffers (BOs)** live in a memory area, "V3DRender buffers", made in
+  pieces of 128 MB as buffers need them (0.39), up to 1 GB of address
+  space by default. A BO's GPU address is its offset in the area, and
+  programs reach it through its piece, so `MMAP_BO` gives its address
+  directly. Pages are claimed from RISC OS as needed, locked, and
   mapped not cached but bufferable (Linux maps v3d BOs write-combined).
   They need not be contiguous: the GPU's MMU joins them up, with 64 KB
   and 1 MB entries where pages happen to be contiguous.
@@ -180,14 +181,15 @@ the GPU's page table (r0 = 0, r1 = GPU address) and the MMU's widths
 
 Load options (0.09), in any order:
 
-- `Size <MB>` (or `Size=<MB>`): the buffer area, 16 to 2048 MB. Without
-  it, the system variable `V3DRender$Size` (MB), else **256 MB**. If the
-  address space can't take that, it is halved until it fits (down to 16
-  MB). The area is address space only: memory is taken as buffers are
-  made and given back when they are freed. All the GPU's buffers must
-  fit in it at once. To change it: `*RMKill V3DRender`, then
-  `*RMLoad V3DRender Size 512`, or `*Set V3DRender$Size 512` in !Boot
-  before V3DRender loads.
+- `Size <MB>` (or `Size=<MB>`): the most the buffer area may grow to,
+  16 to 2048 MB. Without it, the system variable `V3DRender$Size` (MB),
+  read at load and again when a program first uses the GPU, else **1
+  GB** (0.39; 256 MB before). The area is made in 128 MB pieces as
+  buffers need them, and pieces that empty go back when no program has
+  the GPU open; it is address space only: memory is taken as buffers are
+  made and given back when they are freed. If the address space can't
+  take the first piece, it is halved until it fits (down to 16 MB).
+- `Piece <MB>`: the pieces' size, 16 to 128 MB (0.39; for tests).
 - `NoWFI`: waits spin instead of sleeping the CPU until the next
   interrupt.
 - For finding a start-up problem (0.27):

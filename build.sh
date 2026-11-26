@@ -85,7 +85,7 @@ out/jobhost hang | grep -E "passed|failed"
 out/jobhost scale | grep -E "passed|failed|skipped"
 python3 -B tools/v3ddump.py out/obj/hang.dump > out/obj/hang.txt
 { out/jobhost replay out/obj/hang.dump || true; } | grep -q "16 failed" && echo "replay: ok" || { echo "replay: FAIL"; exit 1; }
-grep -q "Hung: bin job" out/obj/hang.txt && grep -q "Wait on Semaphore" out/obj/hang.txt && grep -q "Set Base: address=0x1000" out/obj/hang.txt && grep -q "Tile alloc (qma) 00001000" out/obj/hang.txt \
+grep -q "Hung: bin job" out/obj/hang.txt && grep -q "Wait on Semaphore" out/obj/hang.txt && QMA=$(sed -n 's/^Tile alloc (qma) \([0-9A-F]*\),.*/\1/p' out/obj/hang.txt) && grep -q "Set Base: address=0x$(printf %x 0x$QMA)," out/obj/hang.txt \
   && grep -q "Clear Colors\|Tile Rendering Mode Cfg" out/obj/hang.txt && echo "v3ddump: ok" || { echo "v3ddump: FAIL"; exit 1; }
 AC="-std=gnu11 -O2 -mfpu=vfpv3 -mfloat-abi=hard -Wall -Wextra -Werror"
 # (0.38) UNIXLIB_DIR: a folder with another libunixlib.a to link the kit
@@ -100,7 +100,7 @@ ${T}strip out/obj/v3djob.elf
 # the Pi test kit
 cp "out/V3DRender,ffa" out/obj/
 python3 tools/mkkit.py out/V3DRenderTest.zip V3DRenderTest kit/ReadMe,fff kit/Check,feb \
-  kit/HangTest,feb kit/Replay,feb kit/Scale,feb kit/V3DCheck,fd1 kit/Desk2D,feb kit/Draw2D,fd1 kit/Time2D,feb kit/Time2DProg,fd1 "out/obj/V3DJob,ff8" "out/obj/V3DRender,ffa" \
+  kit/HangTest,feb kit/Replay,feb kit/Scale,feb kit/BOFrag,feb kit/V3DCheck,fd1 kit/Desk2D,feb kit/Draw2D,fd1 kit/Time2D,feb kit/Time2DProg,fd1 "out/obj/V3DJob,ff8" "out/obj/V3DRender,ffa" \
   "kit/RISC3D,ffa" "kit/MesaJob,ffd"
 ls -la "out/V3DRender,ffa" out/V3DRenderTest.zip
 # (delivered kits are numbered: V3DRenderTest-2.zip was 0.02's)
