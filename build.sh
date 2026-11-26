@@ -89,7 +89,8 @@ grep -q "Hung: bin job" out/obj/hang.txt && grep -q "Wait on Semaphore" out/obj/
   && grep -q "Clear Colors\|Tile Rendering Mode Cfg" out/obj/hang.txt && echo "v3ddump: ok" || { echo "v3ddump: FAIL"; exit 1; }
 AC="-std=gnu11 -O2 -mfpu=vfpv3 -mfloat-abi=hard -Wall -Wextra -Werror"
 # (0.38) UNIXLIB_DIR: a folder with another libunixlib.a to link the kit
-# with (riscos-unixlib's release candidates); else the toolchain's
+# with (riscos-unixlib 5.0.3.11, released 26 Nov 2026); else the
+# toolchain's (1.11's UnixLib stops V3DJob at start-up now and then)
 UL=${UNIXLIB_DIR:+-L$UNIXLIB_DIR}
 ${T}gcc $AC -Iinclude -Ikit/src -Icore -static $UL -o out/obj/v3djob.elf kit/src/v3djob.c \
   kit/src/v3djob_riscos.c kit/src/clbuild.c -lm

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **UnixLib 5.0.3.11** (released 26 November 2026) is what the kit is linked with now: `UNIXLIB_DIR` points at its `release/v5.0.3.11/`. Its library is the same code as rc10, which kit 40 was already linked with (all 903 members byte-identical), so kit 40 isn't rebuilt. V3DJob uses no threads and no `sysconf`, so the release's thread-local and processor-count changes don't touch it. The module doesn't use UnixLib.
+
 ## 0.38: scaled presents (26 November 2026)
 
 MESA asked for PRESENT to scale (its handoff of 25 November): its own blit wrote the scaled frame, then PRESENT read and wrote it again.
