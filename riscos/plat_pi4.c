@@ -149,6 +149,25 @@ pi4_arm_clock (uint32_t *hz, uint32_t *max_hz)
   return e;
 }
 
+/* (0.42) the firmware's view of the ARM: the clock it measures, the
+   SoC's temperature (thousandths of a degree) and the most before it
+   throttles, and GET_THROTTLED's bits (0 under-voltage, 1 ARM clock
+   capped, 2 throttled, 3 soft temperature limit; 16-19 the same since
+   start-up) */
+oserror *
+pi4_arm_health (uint32_t *measured_hz, uint32_t *temp_mc, uint32_t *temp_max_mc, uint32_t *throttled)
+{
+  uint32_t echo;
+  oserror *e = mailbox (0x00030047u, 3, 0, 0, &echo, measured_hz);	/* GET_CLOCK_RATE_MEASURED */
+  if (!e)
+    e = mailbox (0x00030006u, 0, 0, 0, &echo, temp_mc);			/* GET_TEMPERATURE */
+  if (!e)
+    e = mailbox (0x0003000Au, 0, 0, 0, &echo, temp_max_mc);		/* GET_MAX_TEMPERATURE */
+  if (!e)
+    e = mailbox (0x00030046u, 0, 0, 0, throttled, &echo);		/* GET_THROTTLED */
+  return e;
+}
+
 /* hz 0: the firmware's maximum. Only with no job running. */
 oserror *
 pi4_set_clock (uint32_t hz, uint32_t *now)

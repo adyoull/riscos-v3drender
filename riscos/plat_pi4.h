@@ -37,6 +37,7 @@ extern int pi4_claim_small;
 void pi4_trace (const char *what, uint32_t a, uint32_t b);	/* (0.41) module.c */
 uint64_t pi4_pt_pa (void);
 oserror *pi4_arm_clock (uint32_t *hz, uint32_t *max_hz);
+oserror *pi4_arm_health (uint32_t *measured_hz, uint32_t *temp_mc, uint32_t *temp_max_mc, uint32_t *throttled);	/* (0.42) */
 void pi4_cache_init (void);		/* (0.15) the kernel's whole-cache ARMops */
 uint32_t pi4_cache_threshold (void);	/* 0: line by line only */
 extern uint32_t pi4_cache_whole;

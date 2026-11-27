@@ -41,7 +41,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 41		/* 0.41 */
+#define VERSION 42		/* 0.42 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -97,6 +97,84 @@ log_once (uint32_t bit, const char *text)
   log_text (text);
 }
 static uint32_t div32 (uint32_t a, uint32_t b);
+/* (0.42) a signed number */
+static void
+write_sdec (int32_t v)
+{
+  if (v < 0)
+    write0 ("-"), v = -v;
+  write_dec ((uint32_t) v);
+}
+
+/* (0.42) *V3DRender presents: the last presents asked for, oldest first:
+   the program's file, the source's handle, size and flags, how many
+   rectangles and the first four (destination, size, source), and the
+   result (0, or a negative errno) */
+static void
+show_presents (void)
+{
+  const struct v3d_present *p = &dev->present;
+  uint32_t n = p->log_n, first = n > V3D_PRESENT_LOG ? n - V3D_PRESENT_LOG : 0;
+  write0 ("Presents asked for: ");
+  write_dec (n);
+  write0 (" (the last ");
+  write_dec (n - first);
+  write0 (", oldest first)");
+  newline ();
+  for (uint32_t k = first; k < n; k++)
+    {
+      const struct v3d_present_log *l = &p->log[k % V3D_PRESENT_LOG];
+      write0 ("  ");
+      write_dec (l->n);
+      write0 (": file ");
+      write_dec (l->file + 1);		/* (as V3DRender_Open gave it) */
+      write0 (", handle ");
+      write_dec (l->handle);
+      write0 (", ");
+      write_dec (l->width);
+      write0 ("x");
+      write_dec (l->height);
+      write0 (", flags ");
+      write_dec (l->flags);
+      write0 (", result ");
+      write_sdec ((int32_t) l->result);
+      write0 (", ");
+      write_dec (l->rect_count);
+      write0 (l->rect_count == 1 ? " rectangle" : " rectangles");
+      for (uint32_t i = 0; i < V3D_PRESENT_LOG_RECTS && i < l->rect_count; i++)
+	{
+	  write0 (i ? "; " : ": ");
+	  write_sdec (l->r[i].width);
+	  write0 ("x");
+	  write_sdec (l->r[i].height);
+	  write0 (" at ");
+	  write_sdec (l->r[i].dst_x);
+	  write0 (",");
+	  write_sdec (l->r[i].dst_y);
+	  write0 (" from ");
+	  write_sdec (l->r[i].src_x);
+	  write0 (",");
+	  write_sdec (l->r[i].src_y);
+	}
+      newline ();
+    }
+}
+
+/* (0.42) GET_THROTTLED's four bits, by name (no table: unrelocated) */
+static void
+throttle_bits (uint32_t b)
+{
+  if (!(b & 15))
+    write0 (" none");
+  if (b & 1)
+    write0 (" under-voltage");
+  if (b & 2)
+    write0 (" ARM clock capped");
+  if (b & 4)
+    write0 (" throttled");
+  if (b & 8)
+    write0 (" soft temperature limit");
+}
 /* (0.41, finding YSFlight's lock-up on 0.40) *V3DRender trace on|off:
    page claims and a line every 2048 ioctls go to the log (V3DRender$Log
    or the Log option), each written and closed at once so the last line
@@ -1437,6 +1515,11 @@ mod_command (int index, const char *tail, int argc)
     {
       while (*tail == ' ')
 	tail++;
+      if ((tail[0] | 32) == 'p' && (tail[1] | 32) == 'r')	/* (0.42) presents */
+	{
+	  show_presents ();
+	  return 0;
+	}
       if ((tail[0] | 32) == 'p')		/* (0.25) pool <MB>: 0 keeps none */
 	{
 	  while (*tail > ' ')
@@ -1687,6 +1770,21 @@ mod_command (int index, const char *tail, int argc)
       write0 (" (the firmware's most: ");
       write_dec (arm_max / 1000000);
       write0 (")");
+      uint32_t meas = 0, tc = 0, tmax = 0, thr = 0;
+      if (!pi4_arm_health (&meas, &tc, &tmax, &thr))
+	{
+	  write0 ("; measured ");		/* (0.42) */
+	  write_dec (meas / 1000000);
+	  newline ();
+	  write0 ("Temperature (C):       ");
+	  write_dec (tc / 1000);
+	  write0 (" (the firmware throttles at ");
+	  write_dec (tmax / 1000);
+	  write0 ("); throttling now:");
+	  throttle_bits (thr);
+	  write0 ("; since start-up:");
+	  throttle_bits (thr >> 16);
+	}
       newline ();
     }
   write0 ("Buffer memory (KB):    ");

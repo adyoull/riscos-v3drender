@@ -283,6 +283,8 @@ struct v3d_dev
   /* (0.31) DRM_IOCTL_RISCOS_PRESENT (v3d_present.c): its own file for the
      lists, the screen's mapping and the staging buffer UIF frames are
      untiled into; the jobs go on the presenting program's file */
+#define V3D_PRESENT_LOG 32
+#define V3D_PRESENT_LOG_RECTS 4
   struct v3d_present
   {
     int file;				/* -1: none yet */
@@ -308,6 +310,14 @@ struct v3d_dev
     int draw;
     uint32_t draw_debug;		/* (0.40) variants for the Pi: see v3d_present.c */
     uint32_t last_error;
+    /* (0.42) the last V3D_PRESENT_LOG presents, as asked, for
+       *V3DRender presents: n counts them all, log[n % size] is the next */
+    uint32_t log_n;
+    struct v3d_present_log
+    {
+      uint32_t n, file, handle, flags, width, height, rect_count, result;
+      struct drm_riscos_present_rect r[V3D_PRESENT_LOG_RECTS];
+    } log[V3D_PRESENT_LOG];
   } present;
   /* (0.31) the screen PRESENT draws to, read afresh each call (the
      platform's; 0: PRESENT isn't offered, -ENOTTY) */

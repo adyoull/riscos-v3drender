@@ -6,7 +6,7 @@ runs in the program and sends its work to V3DRender, as it sends it to
 Linux's v3d driver through a DRM device. RISC3D lists V3DRender as the
 machine's 3D driver.
 
-**Version 0.41, 27 November 2026.** Tested on a Raspberry Pi 4 under native
+**Version 0.42, 27 November 2026.** Tested on a Raspberry Pi 4 under native
 RISC OS 5:
 
 - Mesa's v3d driver (Mesa 26.1.6, through riscos-mesa) draws with it:
@@ -157,7 +157,7 @@ structures and the libdrm layer.
 | `V3DRender_Debug` (&5AFC5) | r0 = 0, r1 = GPU address; r0 = 1; or r0 = 2, r1 = GPU address | r0 = page table entry; r0, r1 = the MMU's address widths; or (2, 0.13) the next BO starts at r1 if free (the kit's replay) |
 
 `*V3DRender [2D on|async|off|fills on|off]` shows the GPU and what it has done (0.17: and turns the desktop's 2D work on or off); `*V3DClock [MHz]`;
-`*V3DPower [cycle]`; `*V3DDump <file>`; `*V3DReset [all]`. `*V3DRender scale draw|compute` (0.40) sets how a scaled present is done: drawn (a textured quad) or computed (the default, as 0.38). `*V3DRender claim batch <n>` (0.41; 1-1024, default 64) is how many pages a buffer's claim asks RISC OS for at a time, and `*V3DRender claim small on|off` (default off) lets buffers under 64 KB take the kernel's own pages when they're above 1 GB. `*V3DRender trace on|off` (0.41) adds each page claim, and a line every 2048 calls, to the log (`V3DRender$Log`), each line written straight to disc so the last survives a lock-up.
+`*V3DPower [cycle]`; `*V3DDump <file>`; `*V3DReset [all]`. `*V3DRender scale draw|compute` (0.40) sets how a scaled present is done: drawn (a textured quad) or computed (the default, as 0.38). `*V3DRender claim batch <n>` (0.41; 1-1024, default 64) is how many pages a buffer's claim asks RISC OS for at a time, and `*V3DRender claim small on|off` (default off) lets buffers under 64 KB take the kernel's own pages when they're above 1 GB. `*V3DRender presents` (0.42) lists the last 32 presents asked for: file, source handle, size, flags, result and up to four rectangles. `*V3DRender trace on|off` (0.41) adds each page claim, and a line every 2048 calls, to the log (`V3DRender$Log`), each line written straight to disc so the last survives a lock-up.
 
 **If something goes wrong (0.10):** `*V3DReset` ends every GPU job, running or
 waiting, and resets the GPU. Programs waiting for those jobs are told they

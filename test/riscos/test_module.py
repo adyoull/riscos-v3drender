@@ -204,6 +204,14 @@ class Pi4(Machine):
                 resp[6] = a1
             elif tag == 0x00030001:
                 resp[6] = 0
+            elif tag == 0x00030047:               # (0.42) GET_CLOCK_RATE_MEASURED
+                resp[6] = 1799999000 if a0 == 3 else 0
+            elif tag == 0x00030006:               # GET_TEMPERATURE
+                resp[6] = 47530
+            elif tag == 0x0003000A:               # GET_MAX_TEMPERATURE
+                resp[6] = 85000
+            elif tag == 0x00030046:               # GET_THROTTLED
+                resp[5] = getattr(self, "throttled", 0)
             elif tag == 0x00030030:               # GET_DOMAIN_STATE
                 resp[6] = getattr(self, "domain", 0) if a0 == 10 else 0
             elif tag == 0x00038030:               # SET_DOMAIN_STATE
@@ -567,7 +575,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 41 and out[8] != 0, "version 0.41, statistics in r8")
+    check(out[0] == 42 and out[8] != 0, "version 0.42, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -1425,6 +1433,30 @@ def test_031_present(data):
     mod.command("V3DRender")
     check("Presents:              4 (" in m.output and "refused:" in m.output,
           "(0.31) *V3DRender shows them:\n%s" % [l for l in m.output.splitlines() if "resent" in l or "refused" in l])
+    # (0.42) *V3DRender presents: each asked for, oldest first
+    m.output = ""
+    check(mod.command("V3DRender", "presents", 1) is None, "(0.42) *V3DRender presents")
+    pl = [l.strip() for l in m.output.splitlines()]
+    want_first = "1: file %d, handle %d, 640x480, flags 0, result 0, 0 rectangles" % (f, h)
+    want_two = ("2: file %d, handle %d, 640x480, flags 0, result 0, 2 rectangles: 640x480 at 0,0 from 0,0; "
+                "100x100 at 1900,1070 from 0,0" % (f, h))
+    check(pl and pl[0].startswith("Presents asked for: ") and want_first in pl and want_two in pl
+          and any(l.startswith("3: ") and "flags 2, result -95" in l for l in pl)
+          and any("handle 77" in l and "result -2" in l for l in pl),
+          "(0.42) the presents listed:\n%s" % "\n".join(pl[:6]))
+    # (0.42) the firmware's view of the ARM
+    m.throttled = 0x50005
+    m.output = ""
+    mod.command("V3DRender")
+    check("ARM clock (MHz):       0 (the firmware's most: 0); measured 1799" in m.output
+          or "; measured 1799" in m.output, "(0.42) the measured ARM clock")
+    check("Temperature (C):       47 (the firmware throttles at 85); throttling now: under-voltage throttled; "
+          "since start-up: under-voltage throttled" in m.output,
+          "(0.42) temperature and throttling:\n%s" % [l for l in m.output.splitlines() if "emperature" in l or "ARM" in l])
+    m.throttled = 0
+    m.output = ""
+    mod.command("V3DRender")
+    check("throttling now: none; since start-up: none" in m.output, "(0.42) no throttling: none")
     mod.swi(2, {0: f})                                    # the last program: PRESENT's file goes
     m.output = ""
     mod.command("V3DRender")
@@ -1942,7 +1974,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.41: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.42: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

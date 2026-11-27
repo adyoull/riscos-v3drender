@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.42: presents listed; the ARM's temperature and throttling (27 November 2026)
+
+- **`*V3DRender presents`** (riscos-mesa asked, for overlapped frames): the last 32 presents asked for, oldest first: the program's file, the source's handle, size and flags, the result (0 or a negative errno), how many rectangles and the first four as asked (size, destination, source). Kept in memory as each PRESENT arrives, so it costs nothing a frame and doesn't change timing.
+  - PRESENT keeps nothing about earlier sources: no cache per handle or window, no "unchanged" skipping, no mapping of a source between calls; every rectangle given is drawn from the source's current contents. What it does share between calls: the staging buffer (a UIF source's edge strips, and 16bpp UIF sources, are untiled into it), the ring of list buffers (each part reused only after its last job), and the screen's mapping (read afresh each call). All its jobs go on the program's render queue, in order, after the source's earlier jobs.
+- **`*V3DRender`'s ARM clock line** adds the clock the firmware measures, and a new line gives the SoC's temperature, the temperature the firmware throttles at, and GET_THROTTLED's flags now and since start-up (under-voltage, ARM clock capped, throttled, soft temperature limit). On the owner's Pi 4 the ARM measured 1800 MHz all through YSFlight's demo, at 32–37 °C, with no flags; it drops to 600 MHz at YSFlight's menu and on an idle desktop (RISC OS's own idle clocking).
+- **Where YSFlight's frame goes** (about 27 ms in its demo): about 22 ms of CPU outside V3DRender, about 4 ms waiting for the GPU, under 1 ms in V3DRender; the GPU busy about 15 ms (5 render jobs a frame). Sent to riscos-mesa (`MESA/handoffs/2026-11-27-v3drender-ysflight-frame-time.md`).
+- **Tests:** emulator: the presents listed (results, flags, rectangles, a bad handle), the measured clock, the temperature and throttling lines (the emulator's firmware answers the four new tags).
+- **Kit 44:** Check, Scale and BOFrag load 0.42. On the owner's Pi 4 (from `$.Test.V42K`): Check all passed; the ARM 1800 MHz measured, 33 °C, never throttled; `*V3DRender presents` listed YSFlight's presents (handle 6, 960x720 UIF, one rectangle each).
+
 ## 0.41: buffers claimed as 0.39 again; switches and a trace (27 November 2026)
 
 0.40 was installed on the owner's Pi and YSFlight was run on it: after about 3 minutes the whole machine locked up (a power-cycle; no record). 0.39 went back into `!RISC3D.GPU`. **0.40 shouldn't be shipped.**

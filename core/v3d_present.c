@@ -1101,6 +1101,21 @@ v3d_present (struct v3d_dev *v3d, int f, struct drm_riscos_present *args)
 {
   v3d_service (v3d);
   int ret = present (v3d, f, args);
+  /* (0.42) kept for *V3DRender presents: which source, flags, and the
+     first rectangles, as asked (before clipping), and the result */
+  struct v3d_present *p = &v3d->present;
+  struct v3d_present_log *l = &p->log[p->log_n % V3D_PRESENT_LOG];
+  l->n = ++p->log_n;
+  l->file = (uint32_t) f, l->handle = args->handle, l->flags = args->flags;
+  l->width = args->width, l->height = args->height;
+  l->rect_count = args->rect_count, l->result = (uint32_t) ret;
+  const struct drm_riscos_present_rect *rr =
+    (const struct drm_riscos_present_rect *) (uintptr_t) args->rects;
+  for (uint32_t i = 0; i < V3D_PRESENT_LOG_RECTS; i++)
+    if (i < args->rect_count && rr && args->rect_count <= DRM_RISCOS_PRESENT_MAX_RECTS)
+      l->r[i] = rr[i];
+    else
+      l->r[i].width = l->r[i].height = 0;
   if (ret && ret != -V3D_ENOTTY)
     {
       v3d->present.refused++;

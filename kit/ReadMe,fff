@@ -1,3 +1,10 @@
+V3DRender 0.42: kit 44, presents listed; the ARM's temperature
+==============================================================
+Same tests as kit 43; Check, Scale and BOFrag load 0.42. New in
+*V3DRender: the ARM clock the firmware measures, the temperature, and
+whether the firmware has throttled; and *V3DRender presents lists the
+last 32 presents asked for. Please send Results and *V3DRender's output.
+
 V3DRender 0.41: kit 43, buffers claimed as 0.39 again
 =====================================================
 Same tests as kit 42; Check, Scale and BOFrag load 0.41. 0.40's faster
