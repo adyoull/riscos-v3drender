@@ -674,3 +674,26 @@ qpusim_csd (const uint32_t cfg[7], qpusim_mem mem, struct qpusim_stats *st,
 	return -1;
   return 0;
 }
+
+/* (0.40) one lookup outside a program, for the host test's draw: the
+   configurations p0 and p1 as a program writes them */
+int
+qpusim_lookup (uint32_t p0, uint32_t p1, float s, float t, qpusim_mem mem,
+	       uint32_t words[2], char *why, unsigned why_len)
+{
+  struct run r;
+  memset (&r, 0, sizeof r);
+  r.mem = mem;
+  r.why = why;
+  r.why_len = why_len;
+  static struct thread th;
+  memset (&th, 0, sizeof th);
+  th.cfg[0] = p0;
+  th.cfg[1] = p1;
+  int n = lookup (&r, &th, 0, s, t, 0);
+  if (n != 2 || r.bad)
+    return -1;
+  words[0] = th.ret[0][0];
+  words[1] = th.ret[0][1];
+  return 0;
+}

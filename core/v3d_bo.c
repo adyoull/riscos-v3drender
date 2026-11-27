@@ -783,7 +783,9 @@ void
 v3d_bo_cpu_clean (struct v3d_dev *v3d, int bo)
 {
   struct v3d_bo *b = &v3d->bos[bo];
-  if (v3d_bo_cpu_cached (b))
+  if (v3d_bo_cpu_cached (b) && b->no_cpu_writes)
+    v3d->stats.cache_skipped++;		/* (0.40) promised */
+  else if (v3d_bo_cpu_cached (b))
     {
       uint64_t t0 = plat_time_ns ();
       plat_cache_clean (v3d_bo_cpu (v3d, bo), b->npages * V3D_PAGE);

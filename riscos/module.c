@@ -41,7 +41,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 39		/* 0.39 */
+#define VERSION 40		/* 0.40 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -1430,6 +1430,29 @@ mod_command (int index, const char *tail, int argc)
 	  v3d_pool_trim (dev, dev->pool_max);
 	  return 0;
 	}
+      /* (0.40) *V3DRender scale draw|compute: how PRESENT scales */
+      if ((tail[0] | 32) == 's')
+	{
+	  while (*tail > ' ')
+	    tail++;
+	  while (*tail == ' ')
+	    tail++;
+	  if ((tail[0] | 32) == 'd')
+	    {
+	      dev->present.draw = 1;
+	      while (*tail > ' ')
+		tail++;
+	      while (*tail == ' ')
+		tail++;
+	      if (*tail >= '0' && *tail <= '9')	/* (variants: see v3d_present.c) */
+		dev->present.draw_debug = parse_dec (tail);
+	    }
+	  else if ((tail[0] | 32) == 'c')
+	    dev->present.draw = 0;
+	  else
+	    return ERR (err_syntax);
+	  return 0;
+	}
       /* *V3DRender 2D on|async|off (0.17) */
       if (tail[0] != '2' || (tail[1] | 32) != 'd')
 	return ERR (err_syntax);
@@ -1764,7 +1787,9 @@ memory_done:;
   write_dec (pi4_cache_whole);
   write0 (" times (from ");
   write_dec (pi4_cache_threshold () / 1024);
-  write0 (" KB)");
+  write0 (" KB); ");
+  write_dec (s->cache_skipped);		/* (0.40) */
+  write0 (" not needed (promised at an import)");
   newline ();
   /* (0.17) the desktop's copies and fills */
   write0 ("Desktop copies (2D):   ");
@@ -1885,7 +1910,19 @@ memory_done:;
       write_dec ((uint32_t) (s->create_ns / 1000u / s->bo_creates));
       write0 (" (zeroing ");
       write_dec ((uint32_t) (s->zero_ns / 1000u / s->bo_creates));
+      write0 (", finding pages ");		/* (0.40) */
+      write_dec ((uint32_t) (pi4_find_ns / 1000u / s->bo_creates));
+      write0 (", claiming them ");
+      write_dec ((uint32_t) (pi4_claim_ns / 1000u / s->bo_creates));
+      write0 (", of which mapping ");
+      write_dec ((uint32_t) (pi4_map_ns / 1000u / s->bo_creates));
       write0 (")");
+      newline ();
+      write0 ("  small, the kernel's pages: ");	/* (0.40) */
+      write_dec (pi4_small_quick);
+      write0 (" (");
+      write_dec (pi4_small_low);
+      write0 (" given back: below 1 GB)");
       newline ();
     }
   /* (0.31) DRM_IOCTL_RISCOS_PRESENT */
@@ -1906,7 +1943,9 @@ memory_done:;
       write_dec (pr->untiled);
       write0 (" UIF frames untiled, ");
       write_dec (pr->scaled);
-      write0 (" scaled); ");
+      write0 (" scaled, ");
+      write_dec (pr->drawn_rects);	/* (0.40) */
+      write0 (pr->draw ? " rectangles drawn, scaling by drawing); " : " rectangles drawn, scaling by compute); ");
       write_dec (pr->probes);
       write0 (" checks");
       newline ();

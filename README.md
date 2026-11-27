@@ -6,7 +6,7 @@ runs in the program and sends its work to V3DRender, as it sends it to
 Linux's v3d driver through a DRM device. RISC3D lists V3DRender as the
 machine's 3D driver.
 
-**Version 0.39, 26 November 2026.** Tested on a Raspberry Pi 4 under native
+**Version 0.40, 27 November 2026.** Tested on a Raspberry Pi 4 under native
 RISC OS 5:
 
 - Mesa's v3d driver (Mesa 26.1.6, through riscos-mesa) draws with it:
@@ -157,7 +157,7 @@ structures and the libdrm layer.
 | `V3DRender_Debug` (&5AFC5) | r0 = 0, r1 = GPU address; r0 = 1; or r0 = 2, r1 = GPU address | r0 = page table entry; r0, r1 = the MMU's address widths; or (2, 0.13) the next BO starts at r1 if free (the kit's replay) |
 
 `*V3DRender [2D on|async|off|fills on|off]` shows the GPU and what it has done (0.17: and turns the desktop's 2D work on or off); `*V3DClock [MHz]`;
-`*V3DPower [cycle]`; `*V3DDump <file>`; `*V3DReset [all]`.
+`*V3DPower [cycle]`; `*V3DDump <file>`; `*V3DReset [all]`. `*V3DRender scale draw|compute` (0.40) sets how a scaled present is done: drawn (a textured quad) or computed (the default, as 0.38).
 
 **If something goes wrong (0.10):** `*V3DReset` ends every GPU job, running or
 waiting, and resets the GPU. Programs waiting for those jobs are told they
@@ -201,7 +201,12 @@ Load options (0.09), in any order:
   - `NoIRQ`: the GPU's interrupt isn't claimed. Waits poll the GPU
     instead, so programs still work, only less efficiently.
   - `NoRISC3D`: V3DRender doesn't register with RISC3D.
-  - `LowMem`: no memory is asked for above 1 GB.
+  - `LowMem`: no memory is asked for above 1 GB. (0.40) Buffers are
+    then made far faster (a 1 MB buffer in about 0.7 ms on the owner's
+    Pi 4, against 16 ms: RISC OS claims each named page through its page
+    reclaiming, about 60 us a page), but they lose the GPU's 64 KB and
+    1 MB entries, and may take the pages below 1 GB that the VideoCore
+    (ReelHWAccel) needs.
 - When the GPU's memory is taken (0.35): not at load, but when a program
   first opens the GPU or the desktop's 2D is turned on. At load
   V3DRender only checks and powers the GPU and registers with RISC3D,

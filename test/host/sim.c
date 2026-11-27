@@ -682,6 +682,38 @@ test_old_struct_csd_reset (void)
   v3d_service (dev);
   CHECK (!dev->bos[ibo].used && !(pt[im.offset >> 12] & (1u << 28)));
   CHECK (dev->pages_used == used0);
+  /* (0.40) the promises: cleaned once at the import, then left alone */
+  {
+    struct drm_riscos_import_memory ip = { .address = (uintptr_t) mem, .size = 3 * 4096,
+      .flags = DRM_RISCOS_IMPORT_NO_CPU_WRITES | DRM_RISCOS_IMPORT_NO_CPU_READS };
+    cl0 = cache_cleans;
+    in0 = cache_invals;
+    uint32_t sk0 = dev->stats.cache_skipped;
+    CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &ip) == 0 && cache_cleans == cl0 + 1);
+    for (int i = 0; i < 3; i++)
+      {
+	k5.bo_handles = (uintptr_t) &ip.handle;
+	CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &k5) == 0);
+	sim_finish (V3D_RENDER);
+	CHECK (ioctl_ (f, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0);
+      }
+    CHECK (cache_cleans == cl0 + 1 && cache_invals == in0 && dev->stats.cache_skipped == sk0 + 6);
+    struct drm_gem_close gp2 = { .handle = ip.handle };
+    CHECK (ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &gp2) == 0);
+    /* reads only promised: cleaned before each job, not invalidated */
+    ip.flags = DRM_RISCOS_IMPORT_NO_CPU_READS;
+    cl0 = cache_cleans;
+    CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &ip) == 0 && cache_cleans == cl0);
+    k5.bo_handles = (uintptr_t) &ip.handle;
+    CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &k5) == 0 && cache_cleans == cl0 + 1);
+    sim_finish (V3D_RENDER);
+    CHECK (ioctl_ (f, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0 && cache_invals == in0);
+    gp2.handle = ip.handle;
+    CHECK (ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &gp2) == 0);
+    ip.flags = 8;				/* unknown */
+    CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &ip) == -V3D_EINVAL);
+    v3d_service (dev);
+  }
 
   /* a client that goes away with its jobs still running */
   int g = v3d_open (dev, 2);
@@ -764,7 +796,7 @@ test_013 (void)
   struct drm_v3d_get_param gp = { .param = DRM_V3D_PARAM_SUPPORTS_TFU };
   CHECK (ioctl_ (f, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0);
   CHECK (cache_cleans == cl0 && cache_invals == in0 && dev->files[f].nstale == 0);
-  struct drm_riscos_import_memory im2 = { .address = (uintptr_t) scr, .size = 4096, .flags = 2 };
+  struct drm_riscos_import_memory im2 = { .address = (uintptr_t) scr, .size = 4096, .flags = 8 };
   CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im2) == -V3D_EINVAL);
   im2.flags = 0;					/* a cached one still is */
   CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im2) == 0);
@@ -2315,11 +2347,181 @@ test_039_area (void)
   area_pages = keep;
 }
 
+/* (0.40) PRESENT's scaling drawn: the render job's list and the bin
+   job's (the last started) read as the GPU would for these lists: the
+   frame from the render list, the store from its generic tile list, the
+   vertices and the fragment shader's lookup from the bin list's shader
+   record; each pixel's s and t interpolated at its centre (the strip's
+   corners), looked up with the interpreter's texture unit, made 8-bit
+   (the tile buffer's RGBA8) and stored in the store's format. */
+static unsigned djobs, dbad;
+static const char *dwhy;
+
+static uint32_t
+rd32 (const uint8_t *p)
+{
+  return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t) p[3] << 24;
+}
+
+static uint32_t
+packet_len (uint8_t op)
+{
+  switch (op)
+    {
+    case 4: case 6: case 13: case 18: case 19: case 26: case 27: case 88: case 97: case 99: case 125:
+      return 1;
+    case 21: case 25: case 56: case 71: case 83: case 119: case 126:
+      return 2;
+    case 23: return 3;
+    case 96: case 124: return 4;
+    case 54: case 64: case 87: case 91: case 92: case 123: return 5;
+    case 20: case 107: case 108: case 109: case 110: case 111: case 120: case 121: case 122: return 9;
+    case 36: return 10;
+    case 29: return 13;
+    default: return 0;
+    }
+}
+
+static void
+exec_draw (uint32_t start, uint32_t end)
+{
+  djobs++;
+  uint8_t *cl = gpu_ptr (start, end - start);
+  uint32_t w = 0, h = 0, gen = 0, gen_end = 0;
+  for (uint32_t i = 0; cl && i < end - start;)
+    {
+      uint32_t n = packet_len (cl[i]);
+      if (!n)
+	{
+	  dbad++, dwhy = "an unknown packet in the render list";
+	  return;
+	}
+      if (cl[i] == 121 && (cl[i + 1] & 15) == 0)
+	w = cl[i + 2] | cl[i + 3] << 8, h = cl[i + 4] | cl[i + 5] << 8;
+      if (cl[i] == 20)
+	gen = rd32 (cl + i + 1), gen_end = rd32 (cl + i + 5);
+      i += n;
+    }
+  uint8_t *g = gen ? gpu_ptr (gen, gen_end - gen) : 0;
+  uint64_t sg = 0;
+  uint32_t dst = 0;
+  for (uint32_t i = 0; g && i < gen_end - gen;)
+    {
+      uint32_t n = packet_len (g[i]);
+      if (!n)
+	{
+	  dbad++, dwhy = "an unknown packet in the generic tile list";
+	  return;
+	}
+      if (g[i] == 29)
+	sg = rd32 (g + i + 1) | (uint64_t) rd32 (g + i + 5) << 32, dst = rd32 (g + i + 9);
+      i += n;
+    }
+  uint32_t bs = regs[V3D_BANK_CORE0][V3D_CLE_CT0QBA / 4], be = regs[V3D_BANK_CORE0][V3D_CLE_CT0QEA / 4];
+  uint8_t *b = gpu_ptr (bs, be - bs);
+  uint32_t rec = 0, nattr = 0, prims = 0, count = 0;
+  for (uint32_t i = 0; b && i < be - bs;)
+    {
+      uint32_t n = packet_len (b[i]);
+      if (!n)
+	{
+	  dbad++, dwhy = "an unknown packet in the bin list";
+	  return;
+	}
+      if (b[i] == 64)
+	rec = rd32 (b + i + 1) & ~31u, nattr = b[i + 1] & 31;
+      if (b[i] == 36)
+	prims = b[i + 1], count = rd32 (b + i + 2);
+      i += n;
+    }
+  uint8_t *r = rec ? gpu_ptr (rec, 36 + 32) : 0;
+  if (!w || !h || !sg || !r || nattr != 2 || prims != 5 || count != 4 || (sg & 0x70))
+    {
+      dbad++, dwhy = "lists not as drawn";
+      return;
+    }
+  uint8_t *u = gpu_ptr (rd32 (r + 16), 8), *xy = gpu_ptr (rd32 (r + 36), 32), *st = gpu_ptr (rd32 (r + 52), 32);
+  if (!u || !xy || !st || r[3] != 2 || rd32 (xy + 24) != w << 8 || rd32 (xy + 28) != h << 8
+      || rd32 (xy) || rd32 (xy + 4))
+    {
+      dbad++, dwhy = "the shader record or vertices";
+      return;
+    }
+  uint32_t fmt = (uint32_t) (sg >> 12) & 63, stride = (uint32_t) (sg >> 28) & 0xFFFFF;
+  uint32_t bpp = fmt == 27 ? 4 : 2;
+  /* the first draw's lists and records, for test/host/cldraw.py */
+  static int dumped;
+  const char *dir = getenv ("V3D_DRAW_DUMP");
+  if (dir && !dumped++)
+    {
+      const struct { const char *name; const uint8_t *p; uint32_t n; } part[] = {
+	{ "rcl", cl, end - start }, { "gen", g, gen_end - gen }, { "bcl", b, be - bs }, { "rec", r, 68 } };
+      for (int k = 0; k < 4; k++)
+	{
+	  char path[256];
+	  snprintf (path, sizeof path, "%s/draw-%s.bin", dir, part[k].name);
+	  FILE *o = fopen (path, "wb");
+	  if (o)
+	    fwrite (part[k].p, 1, part[k].n, o), fclose (o);
+	}
+    }
+  float s0, t0, s1, t1;
+  memcpy (&s0, st, 4), memcpy (&t0, st + 4, 4), memcpy (&s1, st + 24, 4), memcpy (&t1, st + 28, 4);
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      {
+	float s = s0 + (s1 - s0) * ((float) x + 0.5f) / (float) w;
+	float t = t0 + (t1 - t0) * ((float) y + 0.5f) / (float) h;
+	uint32_t words[2];
+	char why[100];
+	if (qpusim_lookup (rd32 (u), rd32 (u + 4), s, t, gpu_ptr, words, why, sizeof why))
+	  {
+	    dbad++, dwhy = "a lookup";
+	    return;
+	  }
+	uint8_t c[4];
+	for (int k = 0; k < 4; k++)
+	  {
+	    float v = qpusim_f16_to_f32 ((uint16_t) (words[k / 2] >> (16 * (k & 1))));
+	    v = v < 0 ? 0 : v > 1 ? 1 : v;
+	    c[k] = (uint8_t) (v * 255.0f + 0.5f);
+	  }
+	uint8_t *m = gpu_ptr (dst + y * stride + x * bpp, bpp);
+	if (!m)
+	  {
+	    dbad++, dwhy = "a store outside the buffers";
+	    return;
+	  }
+	pack (fmt, c, m);
+      }
+}
+
+/* a render job: a plain present's list, or (with a generic tile list) a draw's */
+static void
+exec_any (uint32_t start, uint32_t end)
+{
+  uint8_t *cl = gpu_ptr (start, end - start);
+  for (uint32_t i = 0; cl && i < end - start;)
+    {
+      uint32_t n = packet_len (cl[i]);
+      if (!n)
+	break;
+      if (cl[i] == 20)
+	{
+	  exec_draw (start, end);
+	  return;
+	}
+      i += n;
+    }
+  exec_present (start, end);
+}
+
 static void
 test_038_scale (void)
 {
   setup (42);
   CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  dev->present.draw = 0;
   int f = v3d_open (dev, 1);
   /* 1/n as a float: as the host's, for every size */
   {
@@ -2398,8 +2600,13 @@ test_038_scale (void)
       { { 600, 450, 75, 50, 0, 0 } }, 1 },
   };
   static uint8_t before[sizeof pscr];
-  for (unsigned k = 0; k < sizeof cases / sizeof cases[0]; k++)
+  /* (0.40) each case computed (0.38's way), then drawn */
+  for (unsigned kk = 0; kk < 2 * (sizeof cases / sizeof cases[0]); kk++)
     {
+      unsigned k = kk % (sizeof cases / sizeof cases[0]);
+      int drawn = kk >= sizeof cases / sizeof cases[0];
+      dev->present.draw = drawn;
+      present_exec = drawn ? exec_any : exec_present;
       int is565 = cases[k].fourcc == DRM_FORMAT_RGB565;
       uint32_t cpp = is565 ? 2 : 4;
       int xor = (cases[k].flags & DRM_RISCOS_PRESENT_SRC_UIF_XOR) != 0;
@@ -2433,14 +2640,58 @@ test_038_scale (void)
       uint32_t out = syncobj (f, 0);
       b.out_sync = out;
       csd_bad = 0;
-      uint32_t jobs = csd_jobs, scaled = dev->present.scaled, renders = pjobs;
+      uint32_t jobs = csd_jobs, scaled = dev->present.scaled, renders = pjobs, draws = djobs;
       CHECK (present_ (f, &b) == 0);
-      CHECK (!csd_bad && csd_jobs > jobs && pjobs == renders && dev->present.scaled == scaled + 1);
+      if (!drawn)
+	CHECK (!csd_bad && csd_jobs > jobs && pjobs == renders && dev->present.scaled == scaled + 1);
+      else
+	{
+	  if (dbad)
+	    printf ("  draw, case %u: %s\n", k, dwhy);
+	  CHECK (!dbad && csd_jobs == jobs && djobs > draws && dev->present.scaled == scaled + 1);
+	}
       CHECK (syncobj_done (f, out));
       CHECK (scaled_wrong (sp, &b, cases[k].r, cases[k].nr, before) == 0);
     }
-  printf ("  scaled: %u compute jobs, %u threads, %u instructions, %u lookups, %u writes\n",
-	  csd_jobs, qst.threads, qst.instructions, qst.lookups, qst.writes);
+  printf ("  scaled: %u compute jobs, %u threads, %u instructions, %u lookups, %u writes; %u drawn\n",
+	  csd_jobs, qst.threads, qst.instructions, qst.lookups, qst.writes, djobs);
+  /* (0.40) a draw's order: its bin job after the program's frame (its
+     in_sync) and after the last draw's render job (the shared tile
+     memory); out_sync on its render job */
+  {
+    auto_finish = 0;
+    dev->present.draw = 1;
+    present_exec = 0;
+    struct drm_riscos_present b = a;
+    struct drm_riscos_present_rect br[1] = { { 0, 0, 64, 64, 0, 0 } };
+    b.rects = (uintptr_t) br;
+    b.flags |= DRM_RISCOS_PRESENT_SCALE;
+    b.scaled_width = 600, b.scaled_height = 400;
+    uint32_t o1 = syncobj (f, 0), o2 = syncobj (f, 0);
+    b.out_sync = o1;
+    CHECK (present_ (f, &b) == 0);
+    struct v3d_job *b1 = dev->active[V3D_BIN];
+    CHECK (b1 && busy[V3D_BIN] && dev->head[V3D_RENDER] && !syncobj_done (f, o1));
+    if (b1)
+      CHECK (b1->a.cl.qts == dev->present.bin_gpu && b1->a.cl.qma > b1->a.cl.qts && b1->a.cl.qms >= 8192);
+    uint32_t r1 = dev->head[V3D_RENDER]->seq;
+    b.out_sync = o2;
+    CHECK (present_ (f, &b) == 0);
+    struct v3d_job *b2 = dev->head[V3D_BIN];
+    CHECK (b2 && b2 != b1 && b2->dep[V3D_RENDER] == r1);
+    auto_finish = 1;
+    while (!syncobj_done (f, o2))
+      {
+	while (busy[V3D_BIN])
+	  sim_finish (V3D_BIN);
+	while (busy[V3D_RENDER])
+	  sim_finish (V3D_RENDER);
+	v3d_service (dev);
+      }
+    CHECK (syncobj_done (f, o1) && !dev->head[V3D_BIN] && !dev->head[V3D_RENDER]);
+  }
+  dev->present.draw = 0;		/* the rest is 0.38's compute path */
+  present_exec = exec_present;
 
   /* V3DJob's timing variants (kit/src/scale_progs.h) that draw: each run
      here as a compute job into the screen, checked as PRESENT's are */

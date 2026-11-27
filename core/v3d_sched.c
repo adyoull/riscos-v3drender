@@ -180,7 +180,9 @@ release_job (struct v3d_dev *v3d, struct v3d_job *job)
       /* (0.11) the CPU's copy of a cached or imported BO is invalidated
 	 before its file next sees it (v3d_file_caches, in its context) */
       struct v3d_bo *b = &v3d->bos[job->bos[i]];
-      if (v3d_bo_cpu_cached (b) && !b->stale && b->file >= 0
+      if (v3d_bo_cpu_cached (b) && b->no_cpu_reads)
+	v3d->stats.cache_skipped++;	/* (0.40) promised */
+      else if (v3d_bo_cpu_cached (b) && !b->stale && b->file >= 0
 	  && v3d->files[b->file].used)
 	{
 	  b->stale = 1;

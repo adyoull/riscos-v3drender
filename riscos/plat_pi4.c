@@ -449,14 +449,21 @@ pmp_unmap_release (struct pmp *a, uint32_t first, uint32_t n)
 }
 
 /* Claim pages first..first+n-1 (any physical pages, or from phys_page
-   on if it isn't -1) and map them at the same place. */
+   on if it isn't -1) and map them at the same place. (0.40) In batches
+   of up to CLAIM_BATCH, not 64: the kernel claims each named page through
+   OS_ChangeDynamicArea's page reclaiming, about 60 us a page on the Pi
+   plus a cost a call; a 1 MB buffer took 25 ms in 64-page calls, 16 ms
+   in one. The list is static: claims don't nest (a callback runs only
+   once the SWI that claims has returned). */
+#define CLAIM_BATCH 1024
+static uint32_t claim_list[CLAIM_BATCH * 3];
 oserror *
 pmp_claim_map (struct pmp *a, uint32_t first, uint32_t n, uint32_t phys_page, uint32_t ap)
 {
-  uint32_t list[BATCH * 3];
+  uint32_t *list = claim_list;
   for (uint32_t done = 0; done < n;)
     {
-      uint32_t k = n - done > BATCH ? BATCH : n - done;
+      uint32_t k = n - done > CLAIM_BATCH ? CLAIM_BATCH : n - done;
       for (uint32_t i = 0; i < k; i++)
 	{
 	  list[i * 3] = first + done + i;
@@ -470,7 +477,9 @@ pmp_claim_map (struct pmp *a, uint32_t first, uint32_t n, uint32_t phys_page, ui
 	    list[i * 3 + 1] = list[i * 3],
 	      list[i * 3 + 2] = (ap & ~PAGE_CACHED_REQ)
 		| ((ap & PAGE_CACHED_REQ) ? 0 : PAGE_NOT_CACHEABLE) | PAGE_LOCK;
+	  uint64_t t = plat_time_ns ();
 	  e = pmp_op (a, 22, list, k);
+	  pi4_map_ns += plat_time_ns () - t;	/* (0.40) the mapping alone */
 	}
       if (e)
 	{
@@ -601,12 +610,43 @@ seg_of (uint32_t *p)
   return &pi4.seg[s];
 }
 
+/* (0.40) A small buffer (under 64 KB, too small for the GPU's 64 KB
+   entries) takes the pages the kernel picks, which costs next to nothing
+   (named pages cost about 60 us each), if they're all above 1 GB;
+   otherwise they go back and it's claimed as before */
+uint32_t pi4_small_quick, pi4_small_low;
+
+static int
+small_quick (struct pmp *bo, uint32_t first, uint32_t n, uint32_t ap)
+{
+  if (pmp_claim_map (bo, first, n, DA_RELEASE, ap))
+    return 0;
+  for (uint32_t i = 0; i < n; i++)
+    if (pmp_pa (bo, first + i) < HIGH_FROM)
+      {
+	pmp_unmap_release (bo, first, n);
+	pi4_small_low++;
+	return 0;
+      }
+  pi4_small_quick++;
+  return 1;
+}
+
 int
 plat_pages_claim (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached)
 {
   (void) v3d;
   struct pmp *bo = seg_of (&first);	/* (a BO never crosses segments) */
   uint32_t ap = PAGE_AP_USER_RW | (cached ? PAGE_CACHED_REQ : 0);
+  if (n < HIGH_MIN_RUN && !pi4_low_mem
+      && (pi4_small_quick || pi4_small_low < 64))	/* (a Pi with nothing above 1 GB) */
+    {
+      uint64_t t = plat_time_ns ();
+      int ok = small_quick (bo, first, n, ap);
+      pi4_claim_ns += plat_time_ns () - t;
+      if (ok)
+	return 0;
+    }
   uint32_t done = 0, run = n, least = n < HIGH_MIN_RUN ? n : HIGH_MIN_RUN;
   while (done < n && run >= least && run)
     {
@@ -620,11 +660,15 @@ plat_pages_claim (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached)
 	align = 20;
       else if (run >= 16 && !(at & 15))
 	align = 16;
+      uint64_t t0 = plat_time_ns ();
       uint32_t page = high_run (run, align);
       if (page == DA_RELEASE && align > 12)
 	page = high_run (run, 12);
-      if (page == DA_RELEASE
-	  || pmp_claim_map (bo, first + done, run, page, ap))
+      uint64_t t1 = plat_time_ns ();
+      pi4_find_ns += t1 - t0;		/* (0.40) the search */
+      int bad = page == DA_RELEASE || pmp_claim_map (bo, first + done, run, page, ap);
+      pi4_claim_ns += plat_time_ns () - t1;	/* (0.40) the claims and mapping */
+      if (bad)
 	{
 	  run /= 2;				/* (a failed claim released its own) */
 	  continue;
@@ -633,7 +677,10 @@ plat_pages_claim (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached)
     }
   if (done < n)
     {
-      if (pmp_claim_map (bo, first + done, n - done, DA_RELEASE, ap))
+      uint64_t t1 = plat_time_ns ();
+      oserror *e = pmp_claim_map (bo, first + done, n - done, DA_RELEASE, ap);
+      pi4_claim_ns += plat_time_ns () - t1;
+      if (e)
 	{
 	  if (done)
 	    pmp_unmap_release (bo, first, done);
@@ -969,6 +1016,7 @@ plat_irq_restore (unsigned cpsr)
 int pi4_no_wfi;
 uint32_t pi4_area_mb = 1024;
 uint32_t pi4_piece_mb;			/* (0.39) Piece <MB>, 0: 128 */
+uint64_t pi4_find_ns, pi4_claim_ns, pi4_map_ns;	/* (0.40) buffers' pages: searching, claiming (and mapping) */
 uint32_t pi4_area_clamp;		/* (0.30) the clamp RISC OS had (put back) */
 
 /* where the page table is (for *V3DRender) */

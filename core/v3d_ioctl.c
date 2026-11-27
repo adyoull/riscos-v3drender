@@ -189,7 +189,8 @@ import_memory (struct v3d_dev *v3d, int f, struct drm_riscos_import_memory *args
   if (!h)
     return -V3D_ENOMEM;
   v3d_service (v3d);
-  if ((args->flags & ~DRM_RISCOS_IMPORT_UNCACHED)
+  if ((args->flags & ~(DRM_RISCOS_IMPORT_UNCACHED | DRM_RISCOS_IMPORT_NO_CPU_WRITES
+			| DRM_RISCOS_IMPORT_NO_CPU_READS))
       || (uint64_t) (uintptr_t) args->address != args->address)
     return -V3D_EINVAL;
   int bo, ret = v3d_bo_import (v3d, (uintptr_t) args->address, args->size, &bo);
@@ -197,6 +198,16 @@ import_memory (struct v3d_dev *v3d, int f, struct drm_riscos_import_memory *args
     return ret;
   v3d->bos[bo].file = (int16_t) f;
   v3d->bos[bo].nocache = (args->flags & DRM_RISCOS_IMPORT_UNCACHED) != 0;
+  /* (0.40) the CPU won't write it: clean it once, now, and not before
+     each job; won't read it: no invalidate after each */
+  v3d->bos[bo].no_cpu_writes = (args->flags & DRM_RISCOS_IMPORT_NO_CPU_WRITES) != 0;
+  v3d->bos[bo].no_cpu_reads = (args->flags & DRM_RISCOS_IMPORT_NO_CPU_READS) != 0;
+  if (v3d->bos[bo].no_cpu_writes && v3d_bo_cpu_cached (&v3d->bos[bo]))
+    {
+      v3d->bos[bo].no_cpu_writes = 0;
+      v3d_bo_cpu_clean (v3d, bo);
+      v3d->bos[bo].no_cpu_writes = 1;
+    }
   v3d->files[f].handles[h] = (uint16_t) bo;
   args->handle = h;
   args->offset = v3d_bo_offset (v3d, bo);
@@ -522,6 +533,63 @@ v3d_submit_render (struct v3d_dev *v3d, int f, uint32_t start, uint32_t end,
     {
       fence->q = V3D_RENDER;
       fence->seq = job->seq;
+    }
+  v3d_pump (v3d);
+  plat_irq_restore (s);
+  return 0;
+}
+
+/* (0.40) PRESENT's scaling drawn: a bin job and its render job on file
+   f's queues, as SUBMIT_CL's (qma/qms/qts: the binner's memory), holding
+   BOs bos[0..n-1]; the bin job also after `after` (the last draw's
+   render job, which read the same tile memory) */
+int
+v3d_submit_draw (struct v3d_dev *v3d, int f, uint32_t bcl_start, uint32_t bcl_end,
+		 uint32_t qma, uint32_t qms, uint32_t qts, uint32_t rcl_start, uint32_t rcl_end,
+		 const uint16_t *bos, uint32_t n, uint32_t in_sync, uint32_t out_sync,
+		 struct v3d_fence after, struct v3d_fence *fence)
+{
+  if (n > V3D_JOB_FEW_BOS)
+    return -V3D_EINVAL;
+  struct v3d_job *render = new_job (v3d, f, V3D_RENDER);
+  struct v3d_job *bin = render ? new_job (v3d, f, V3D_BIN) : 0;
+  if (!bin)
+    {
+      if (render)
+	free_unsubmitted (v3d, render);
+      return -V3D_ENOMEM;
+    }
+  render->a.cl.start = rcl_start;
+  render->a.cl.end = rcl_end;
+  render->a.cl.bstart = bcl_start;
+  render->a.cl.bend = bcl_end;
+  render->a.cl.qma = bin->a.cl.qma = qma;
+  render->a.cl.qms = bin->a.cl.qms = qms;
+  render->a.cl.qts = bin->a.cl.qts = qts;
+  bin->a.cl.start = bcl_start;
+  bin->a.cl.end = bcl_end;
+  bin->a.cl.render = render;
+  render->bos = render->few;
+  for (uint32_t i = 0; i < n; i++)
+    {
+      v3d_bo_get (v3d, bos[i]);
+      v3d_bo_cpu_clean (v3d, bos[i]);
+      render->bos[render->nbos++] = bos[i];
+    }
+  add_syncobj_dep (v3d, f, bin, in_sync);
+  if (after.seq)
+    add_dep (bin, after);
+  implicit_deps (v3d, render);
+  unsigned s = plat_irq_off ();
+  v3d_push_job (v3d, bin);
+  struct v3d_fence bf = { V3D_BIN, bin->seq };
+  add_dep (render, bf);
+  v3d_push_job (v3d, render);
+  attach_fences (v3d, f, render, out_sync);
+  if (fence)
+    {
+      fence->q = V3D_RENDER;
+      fence->seq = render->seq;
     }
   v3d_pump (v3d);
   plat_irq_restore (s);
@@ -899,6 +967,10 @@ v3d_init (struct v3d_dev *v3d)
   v3d->stats.first_hang.q = v3d->stats.last_hang.q = ~0u;	/* none yet */
   v3d->twod.file = -1;			/* (0.17) no 2D yet */
   v3d->present.file = -1;		/* (0.31) no PRESENT yet */
+  v3d->present.draw = 0;		/* (0.40) scaling computed: drawn is no
+					   faster (both wait on the TMU) and
+					   would share the render queue with
+					   the program's own drawing */
   int ret = v3d_bo_init (v3d);
   if (ret)
     return ret;

@@ -116,6 +116,19 @@ struct drm_riscos_import_memory { __u64 address; __u32 size, handle, offset, fla
    DRM_RISCOS_IMPORT_UNCACHED: the CPU doesn't cache this memory (screen
    memory, screen banks), so V3DRender does no cache maintenance for it. */
 #define DRM_RISCOS_IMPORT_UNCACHED 1u
+/* (0.40) Promises that skip cache maintenance on cached memory (0.13-0.39
+   refuse them with EINVAL, so a program can try and drop them):
+   DRM_RISCOS_IMPORT_NO_CPU_WRITES: the CPU never writes this memory while
+   it is imported (only the GPU does), so it needn't be cleaned before
+   each job: V3DRender cleans it once, at the import.
+   DRM_RISCOS_IMPORT_NO_CPU_READS: the CPU never reads it while it is
+   imported (another device, such as the display's overlay, does), so it
+   needn't be invalidated after each job.
+   With both, V3DRender does no cache maintenance on it after the import:
+   an overlay buffer the GPU draws and the display shows. Breaking the
+   promise shows stale pixels (reads) or loses the GPU's (writes). */
+#define DRM_RISCOS_IMPORT_NO_CPU_WRITES 2u
+#define DRM_RISCOS_IMPORT_NO_CPU_READS 4u
 
 /* (0.13) DRM_IOCTL_RISCOS_FILE_STATS: time on the GPU, as Linux's fdinfo
    engine statistics. Per queue (V3D_BIN, V3D_RENDER, V3D_TFU, V3D_CSD,

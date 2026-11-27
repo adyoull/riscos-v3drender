@@ -116,6 +116,7 @@ struct v3d_bo
      both need cache maintenance around jobs */
   uint8_t cached, imported, stale;	/* stale: invalidate before the file sees it */
   uint8_t nocache;			/* (0.13) imported memory the CPU doesn't cache */
+  uint8_t no_cpu_writes, no_cpu_reads;	/* (0.40) promised at the import */
   int16_t file;				/* the file that made it (-1: V3DRender's) */
   uintptr_t cpu;			/* imported: the program's address */
   uint64_t *pa;				/* imported: each page's physical address */
@@ -180,6 +181,8 @@ struct v3d_stats
      was topped up); the area's segments made after the first, and given
      back */
   uint32_t overflow_late, segs_grown, segs_shrunk, pad3;
+  /* (0.40) cleans and invalidates not done, as promised at an import */
+  uint32_t cache_skipped, pad4;
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -295,6 +298,15 @@ struct v3d_dev
 					   screen; their edges untiled first */
     uint32_t code_handle, code_gpu;	/* (0.38) the scaling program */
     uint32_t scaled, scaled_rects;	/* (0.38) scaled presents, and their rectangles */
+    /* (0.40) scaling drawn (bin and render jobs, v3d_draw_prog.h's
+       shaders) instead of computed: the shaders, the binner's memory, the
+       last draw's render job (the next one's bin job waits for it), and
+       the rectangles drawn; draw: 1 to draw (the default), 0 to compute */
+    uint32_t draw_code_handle, draw_code_gpu, bin_handle, bin_gpu, bin_bytes;
+    struct v3d_fence draw_last;
+    uint32_t drawn_rects;
+    int draw;
+    uint32_t draw_debug;		/* (0.40) variants for the Pi: see v3d_present.c */
     uint32_t last_error;
   } present;
   /* (0.31) the screen PRESENT draws to, read afresh each call (the
@@ -402,6 +414,11 @@ int v3d_submit_render (struct v3d_dev *v3d, int f, uint32_t start, uint32_t end,
 		       uint32_t out_sync, struct v3d_fence *fence);
 /* (0.38) a compute job likewise (cfg as DRM_V3D_SUBMIT_CSD's); with
    clean, a cache-clean job after it carries the fences */
+uint32_t v3d_f32_ratio (uint32_t a, uint32_t b);	/* (0.40) a / b as a float's bits */
+int v3d_submit_draw (struct v3d_dev *v3d, int f, uint32_t bcl_start, uint32_t bcl_end,
+		     uint32_t qma, uint32_t qms, uint32_t qts, uint32_t rcl_start, uint32_t rcl_end,
+		     const uint16_t *bos, uint32_t n, uint32_t in_sync, uint32_t out_sync,
+		     struct v3d_fence after, struct v3d_fence *fence);	/* (0.40) */
 int v3d_submit_compute (struct v3d_dev *v3d, int f, const uint32_t cfg[7],
 			const uint16_t *bos, uint32_t n, uint32_t in_sync,
 			uint32_t out_sync, int clean, struct v3d_fence *fence);

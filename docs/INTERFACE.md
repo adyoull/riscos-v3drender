@@ -122,6 +122,18 @@ drm_riscos_import_memory { __u64 address; __u32 size, handle, offset, flags;
   of the frame on every job (8 MB at 1920x1080). Don't set it for memory
   the CPU caches (a sprite in the program's heap): the CPU would then read
   stale lines.
+- **Promises (0.40)**, for memory the GPU only reads or only writes:
+  - **`DRM_RISCOS_IMPORT_NO_CPU_WRITES`** (2): the CPU won't write this
+    memory while it is imported (a texture or overlay source written
+    before the import). It is cleaned from the CPU's cache once, at the
+    import, and never again before a job.
+  - **`DRM_RISCOS_IMPORT_NO_CPU_READS`** (4): the CPU won't read it while
+    it is imported (a frame the GPU writes and the display shows). It is
+    never invalidated after a job.
+  - Both together: no cache maintenance after the import, as with
+    `UNCACHED`, for memory the CPU does cache.
+  - Breaking a promise gives stale data, not an error. `*V3DRender`'s
+    cache line counts the maintenance not needed.
 - Other `flags` bits are refused with `EINVAL`. 0.11 and 0.12 refuse any
   `flags` (as `pad`) with `EINVAL`, so a program can try the flag and,
   if refused, import again without it.
@@ -201,6 +213,7 @@ struct drm_riscos_present
   - The source must be UIF (`SRC_UIF` or `SRC_UIF_XOR`), RGBA8 or RGB565, at most 4096x4096. The padding may be at most 15 UIF blocks (120 rows) past the height, and the XOR form needs a padded height of a whole number of 32 blocks (256 rows), as Mesa makes it.
   - Shown at its own size with nearest, it's an ordinary present.
   - Done by a compute job a rectangle: the GPU's texture unit samples the frame and its TMU writes the screen. A cache-clean job after the last rectangle carries `out_sync`.
+  - (0.40) Or drawn, after `*V3DRender scale draw`: a bin job and a render job a rectangle, a quad textured from the frame, stored to the screen by the tile buffer. The pixels are the same. It isn't faster (800x500 at 1600x1000 on the owner's Pi 4: 3.6 ms bilinear, 3.5 nearest, against 3.5 and 3.3 computed: both wait on the texture unit), and it would share the render queue with the program's own drawing, so computing stays the default (`*V3DRender scale compute`).
   - On the owner's Pi 4: 800x500 shown at 1600x1000 takes 3.5 ms of GPU time bilinear, 3.3 ms nearest (unscaled 1600x1000: 2.3 ms).
   - The texture unit widens 5 and 6-bit channels by repeating their top bits (5-bit 3 reads as 24 of 255). Bilinear is within a step and 1/64 of the four texels' spread of the exact value.
   - Older V3DRenders refuse `SCALE` with `-EINVAL`, so a check (`rect_count` 0) with it tells whether it's offered.
@@ -215,7 +228,7 @@ struct drm_riscos_present
   - 16bpp 5:6:5 (C64K) and 1:5:5:5 (C32K), TBGR or TRGB.
   - Any other screen (4K colours, 8bpp and below, 24bpp packed, YCbCr): `-EINVAL`.
 - **Order:**
-  - The jobs go on the calling program's render queue (scaled: its compute queue, then a cache clean).
+  - The jobs go on the calling program's render queue (scaled: its compute queue, then a cache clean; drawn, 0.40: its bin and render queues).
   - They run after the program's earlier jobs that used the source BO, and after `in_sync`.
   - `out_sync` is signalled when the last of them has finished.
   - When every rectangle is clipped away, nothing is drawn and `out_sync` is signalled at once.

@@ -313,6 +313,7 @@ int sys_pa_width (void) { return dev->pa_width; }
 unsigned sys_ram_mb (void) { return 4096; }
 const char *sys_screen (struct sys_screen *s) { (void) s; return "no screen here"; }
 void sys_cursors (int on) { (void) on; }
+int sys_cli (const char *cmd) { (void) cmd; return 1; }
 
 void
 sys_status (const char *also_to)

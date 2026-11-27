@@ -98,11 +98,14 @@ bo_new (struct bo *b, uint32_t size)
   return r;
 }
 
+static uint32_t import_flags;		/* (0.40) bo_import's flags */
+static int scale_one;			/* (0.40) V3DJob scale1 */
+
 /* (0.11) the program's own memory as a BO */
 static int
 bo_import (struct bo *b, uint8_t *mem, uint32_t size)
 {
-  struct drm_riscos_import_memory im = { .address = (uintptr_t) mem, .size = size };
+  struct drm_riscos_import_memory im = { .address = (uintptr_t) mem, .size = size, .flags = import_flags };
   int r = ioctl_ (DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im);
   if (r)
     {
@@ -249,6 +252,8 @@ stats (void)
 }
 
 enum { ST_JOBS = 0, ST_IRQS = 5, ST_IRQS_EMPTY, ST_OVERFLOWS, ST_OVERFLOW_MISSES, ST_MMU_ERRORS };
+/* (0.40) struct v3d_stats' cache_cleans, cache_invals, cache_skipped */
+enum { ST_CACHE_CLEANS = 94, ST_CACHE_INVALS = 95, ST_CACHE_SKIPPED = 118 };
 
 /* the TFU copies a raster image into one of the GPU's tiled layouts, as
    Mesa's v3dX(tfu) does for a blit (32-bit pixels as R32F: no conversion);
@@ -576,8 +581,61 @@ test_stats (void)
   struct drm_gem_close c = { .handle = im.handle };
   if (!r)
     ioctl_ (DRM_IOCTL_GEM_CLOSE, &c);
-  im.flags = 2;
+  im.flags = 0x100;
   check (ioctl_ (DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im) == -22, "an unknown import flag refused (EINVAL)");
+}
+
+/* Test 17 (0.40): memory imported with DRM_RISCOS_IMPORT_NO_CPU_WRITES and
+   NO_CPU_READS (an overlay buffer the GPU draws and the display shows)
+   is cleaned once at the import and then left alone: no clean before
+   each job, no invalidate after. A 1080p frame (above the whole-cache
+   threshold), drawn 10 times on it, timed against the same without the
+   promises. */
+static void
+test_promised (void)
+{
+  uint32_t w = 1920, h = 1080, tsize = (w * h * 4 + 8192 + 4095) & ~4095u;
+  uint8_t *mem = malloc (tsize + 4096);
+  if (!mem)
+    {
+      check (0, "memory to import");
+      return;
+    }
+  for (int promised = 0; promised < 2; promised++)
+    {
+      struct frame f;
+      import_mem = (uint8_t *) (((uintptr_t) mem + 4095) & ~(uintptr_t) 4095);
+      import_flags = promised ? DRM_RISCOS_IMPORT_NO_CPU_WRITES | DRM_RISCOS_IMPORT_NO_CPU_READS : 0;
+      int r = frame_new (&f, w, h, 0);
+      import_mem = 0;
+      import_flags = 0;
+      if (r)
+	{
+	  check (0, promised ? "an import with both promises" : "an import without");
+	  break;
+	}
+      uint32_t const *st = stats ();
+      uint32_t c0 = st[ST_CACHE_CLEANS], i0 = st[ST_CACHE_INVALS], k0 = st[ST_CACHE_SKIPPED];
+      unsigned t0 = now_cs ();
+      int ok = 1;
+      for (int i = 0; i < 10 && ok; i++)
+	ok = frame_submit (&f, 0xFF000000u | (uint32_t) i) == 0 && wait_sync (200) == 0;
+      /* the program's next call is when invalidates are done */
+      struct drm_v3d_get_param gp = { .param = DRM_V3D_PARAM_SUPPORTS_TFU };
+      ioctl_ (DRM_IOCTL_V3D_GET_PARAM, &gp);
+      unsigned cs = now_cs () - t0;
+      st = stats ();
+      uint32_t c = st[ST_CACHE_CLEANS] - c0, inv = st[ST_CACHE_INVALS] - i0, k = st[ST_CACHE_SKIPPED] - k0;
+      printf ("    %s: 10 frames in %u cs; %u cleans, %u invalidates, %u not needed\n",
+	      promised ? "promised" : "not promised", cs, c, inv, k);
+      if (promised)
+	check (ok && c == 0 && inv == 0 && k >= 20,
+	       "with both promises: no clean before the jobs, no invalidate after (0.40)");
+      else
+	check (ok && c >= 10 && inv >= 1, "without: cleaned before each job, invalidated after");
+      frame_free (&f);
+    }
+  free (mem);
 }
 
 /* Test 6 (kit 3) gave the binner 8 KB for a 1080p frame: it didn't run out
@@ -1332,6 +1390,19 @@ test_scale (void)
   src_fill (&c);
   src_fill (&d);
   src_fill (&x);
+  /* (0.40) each case drawn, then computed (the default);
+     a module before 0.40 refuses the command: computed only */
+  for (int way = 0; way < (scale_one ? 1 : 2); way++)
+  {
+  if (sys_cli (way ? "V3DRender scale compute" : "V3DRender scale draw"))
+    {
+      if (!way)
+	printf ("  (V3DRender before 0.40: scaling computed only)\n");
+      else
+	break;
+    }
+  else
+    printf ("  scaling %s:\n", way ? "computed (0.38's way)" : "drawn (0.40)");
   static const struct { int which; uint32_t flags, sw, sh, n; struct drm_riscos_present_rect r[2]; const char *what; } cases[] = {
     { 0, 0, 640, 400, 1, { { 0, 0, 640, 400, 0, 0 } }, "320x200 to 640x400, nearest" },
     { 0, DRM_RISCOS_PRESENT_LINEAR, 640, 400, 1, { { 0, 0, 640, 400, 0, 0 } }, "320x200 to 640x400, bilinear" },
@@ -1344,7 +1415,7 @@ test_scale (void)
     { 4, DRM_RISCOS_PRESENT_LINEAR, 500, 400, 1, { { 100, 50, 500, 400, 0, 0 } },
       "RGBA8 (UIF with XOR) 200x250 to 500x400, bilinear" },
   };
-  for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++)
+  for (unsigned i = 0; i < (scale_one ? 1 : sizeof cases / sizeof cases[0]); i++)
     {
       const struct src *srcs[5] = { &a, &b, &c, &d, &x }, *s = srcs[cases[i].which];
       sys_cursors (0);			/* (the cursor's flashing would be "outside") */
@@ -1390,6 +1461,8 @@ test_scale (void)
 
   /* the time: 800x500 to 1600x1000 (MESA's case), bilinear and nearest,
      against the same frame presented unscaled at 1600x1000 */
+  if (scale_one)
+    break;
   if (pw >= 1600 && ph >= 1000 && k.bpp == 4)
     {
       struct src big = { .fourcc = DRM_FORMAT_ABGR8888, .w = 800, .h = 500, .ph = 504 };
@@ -1419,6 +1492,8 @@ test_scale (void)
       bo_free (&big.b);
       bo_free (&full.b);
     }
+  }
+  sys_cli ("V3DRender scale compute");	/* (the default) */
 done:
   for (unsigned y = 0; y < ph; y++)
     memcpy (scr.base + (size_t) y * scr.stride, saved + (size_t) y * scr.stride, pw * k.bpp);
@@ -1642,6 +1717,8 @@ main (int argc, char **argv)
       hang = 1;
     else if (!strcmp (argv[i], "scale"))
       scale = 1;			/* (0.38) test 14 only */
+    else if (!strcmp (argv[i], "scale1"))
+      scale = 1, scale_one = 1;		/* (0.40) its first case only, drawn */
     else if (!strcmp (argv[i], "frag"))
       frag = 1;				/* (0.39) test 16 only */
     else if (!strcmp (argv[i], "replay") && i + 1 < argc)
@@ -1696,7 +1773,9 @@ main (int argc, char **argv)
       test_scale ();
       printf ("\n15. Where a scaled present's time goes (0.38)\n");
       struct sys_screen scr;
-      if (sys_screen (&scr))
+      if (scale_one)
+	printf ("  (skipped: scale1)\n");
+      else if (sys_screen (&scr))
 	printf ("  (skipped: not on the Pi)\n");	/* (the build machine's GPU runs only csd_prog) */
       else
 	{
@@ -1786,6 +1865,8 @@ main (int argc, char **argv)
       test_where ();
       printf ("\n13. GPU time per program, and imports the CPU doesn't cache (0.13)\n");
       test_stats ();
+      printf ("\n17. Imports the CPU only lets the GPU write and the display read (0.40)\n");
+      test_promised ();
       printf ("\n7. Through RISC3D\n");
       test_risc3d ();
       uint32_t const *st = stats ();

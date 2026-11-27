@@ -24,6 +24,7 @@ int sys_reset (int all);		/* V3DRender_Reset (0.10: ends every job) */
    (the build machine) */
 struct sys_screen { uint8_t *base; unsigned width, height, stride, log2bpp, ncolour, flags; };
 const char *sys_screen (struct sys_screen *s);
+int sys_cli (const char *cmd);		/* (0.40) a * command: 0 if it worked */
 void sys_cursors (int on);		/* (0.38) the text cursor off (0) or back (1) */
 const char *sys_risc3d_info (const char **name, unsigned *flags, unsigned *ioctl_swi,
 			     const char **drm);

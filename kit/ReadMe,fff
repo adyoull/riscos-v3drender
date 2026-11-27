@@ -1,3 +1,14 @@
+V3DRender 0.40: kit 42, cheaper buffers and a drawn scale
+=========================================================
+Check now also runs test 17: an import the CPU promises not to write
+again (cleaned once) or not to read (no invalidate after jobs).
+Scale runs test 14 twice: drawn (*V3DRender scale draw), then computed
+(the default). Both are checked pixel by pixel and timed.
+BOFrag as kit 41; *V3DRender's "time each" line now shows where a new
+buffer's time goes (finding, claiming, mapping), and how many small
+ones took the kernel's own pages. Please send Results and *V3DRender's
+output. V3DJob in this kit is linked with UnixLib 5.0.3.12.
+
 V3DRender 0.39: kit 41, buffer area
 ===================================
 BOFrag (new) loads V3DRender 0.39 from this folder and runs V3DJob's

@@ -16,8 +16,9 @@ INC="-Iinclude -Icore -Icore/compat"
 # (must match the copy in core/)
 QPU="tools/qpu/mesa/qpu_instr.c tools/qpu/mesa/qpu_pack.c tools/qpu/mesa/qpu_disasm.c"
 gcc -D_GNU_SOURCE -std=gnu11 -Itools/qpu/mesa -o out/mkscale tools/qpu/mkscale.c $QPU
-out/mkscale out/v3d_scale_prog.h out/scale_progs.h
+out/mkscale out/v3d_scale_prog.h out/scale_progs.h out/v3d_draw_prog.h
 cmp out/v3d_scale_prog.h core/v3d_scale_prog.h
+cmp out/v3d_draw_prog.h core/v3d_draw_prog.h	# (0.40) the scaling draw's shaders
 cmp out/scale_progs.h kit/src/scale_progs.h
 
 # the host test, with the address and undefined-behaviour checkers; its
@@ -30,7 +31,9 @@ for c in $QPU; do
 done
 gcc -D_GNU_SOURCE -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined $INC \
   -Itools/qpu/mesa -o out/sim test/host/sim.c test/host/qpusim.c $CORE out/qpu/*.o -lm
-out/sim
+mkdir -p out/draw
+V3D_DRAW_DUMP=out/draw out/sim
+python3 -B test/host/cldraw.py test/host/v3d_packet.xml out/draw	# (0.40) the scaling draw's lists
 
 T=${RISCOS_TOOLCHAIN:?set RISCOS_TOOLCHAIN}/bin/arm-riscos-gnueabihf-
 MC="-std=gnu11 -O2 -marm -march=armv7-a -mno-unaligned-access -fpie -fvisibility=hidden \

@@ -101,6 +101,13 @@ sys_ram_mb (void)
   return (unsigned) ((unsigned long long) pages * size >> 20);
 }
 
+/* (0.40) a * command; 0 if it worked */
+int
+sys_cli (const char *cmd)
+{
+  return _swix (OS_CLI, _IN (0), cmd) != 0;
+}
+
 void
 sys_cursors (int on)
 {

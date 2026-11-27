@@ -633,6 +633,190 @@ gen_tidx (void)
 #define ROWS 16
 #define THREADS 1
 
+/* ---- (0.40) PRESENT's scaling as a draw ------------------------------
+
+   The scaled frame drawn as one rectangle (a triangle strip of four
+   vertices) with the source as its texture, so the screen is written
+   through the tile buffer as whole tiles, as a plain present's stores
+   are, instead of the TMU's writes (0.38: about twice a plain present).
+   Three programs, one thread; the coordinate and vertex shaders single
+   segment (no thread switch before the end), the fragment shader with
+   its last thread switch before its tile buffer writes:
+
+   The vertices come already placed (V3DRender works them out): attribute
+   0 is Xs, Ys (ints, 1/256 pixel, in the frame), attribute 1 is the
+   texture's s, t. The VPM's input and output share one segment, rows in
+   order: the coordinate shader reads Xs, Ys (rows 0, 1) and writes the
+   clip position (0, 0, 0, 1: clipping is off), then Xs, Ys (rows 0-5);
+   the vertex shader reads Xs, Ys, s, t (rows 0-3) and writes Xs, Ys, Zs
+   (0), 1/Wc (1), then the two varyings s, t (rows 0-5). (Mesa's layout,
+   v3d_nir_lower_io.c.) Both wait for their VPM writes (GFXH-1684).
+
+   The fragment shader: s and t from the varyings (Mesa's perspective
+   form, vary * W + C; W is 1), one lookup (uniforms 0 and 1: the
+   texture's state and sampler, as the compute program's), and its two
+   16-bit words straight to the tile buffer (TLB, F16, the default
+   configuration all ones: per pixel, render target 0, swapped halves,
+   four channels, Mesa's for an 8-bit target). */
+static void
+end_prog (void)
+{
+  plain ()->sig.thrsw = true;
+  plain ();
+  plain ();
+}
+
+/* A fragment shader always switches thread before its tile buffer
+   writes, the last switch (two in a row) taking it into its final
+   section, where it holds the tile's scoreboard (Mesa:
+   vir_emit_last_thrsw; only non-fragment shaders may start there). Its
+   third slot is a nop. On the Pi, a fragment shader started in the final
+   section had its writes dropped: nothing drawn. */
+static void
+last_thrsw (void)
+{
+  plain ()->sig.thrsw = true;
+  plain ()->sig.thrsw = true;
+  plain ();
+}
+
+static int with_marker;
+static void marker (void);
+
+static void
+gen_draw_cs (void)
+{
+  n = 0;
+  if (with_marker)
+    marker ();
+  add (V3D_QPU_A_LDVPMV_IN, D_RF (1), imm (0), none);
+  add (V3D_QPU_A_LDVPMV_IN, D_RF (2), imm (1), none);
+  mul (V3D_QPU_M_MOV, D_RF (3), imm (0x3F800000), none);	/* 1.0 */
+  mul (V3D_QPU_M_MOV, D_RF (4), imm (0), none);
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (0), rf (4));	/* Xc */
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (1), rf (4));	/* Yc */
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (2), rf (4));	/* Zc */
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (3), rf (3));	/* Wc */
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (4), rf (1));	/* Xs */
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (5), rf (2));	/* Ys */
+  add (V3D_QPU_A_VPMWT, D_M (V3D_QPU_WADDR_NOP), none, none);
+  end_prog ();
+}
+
+static void
+gen_draw_vs (void)
+{
+  n = 0;
+  if (with_marker)
+    marker ();
+  add (V3D_QPU_A_LDVPMV_IN, D_RF (1), imm (0), none);
+  add (V3D_QPU_A_LDVPMV_IN, D_RF (2), imm (1), none);
+  add (V3D_QPU_A_LDVPMV_IN, D_RF (5), imm (2), none);
+  add (V3D_QPU_A_LDVPMV_IN, D_RF (6), imm (3), none);
+  mul (V3D_QPU_M_MOV, D_RF (3), imm (0x3F800000), none);
+  mul (V3D_QPU_M_MOV, D_RF (4), imm (0), none);
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (0), rf (1));	/* Xs */
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (1), rf (2));	/* Ys */
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (2), rf (4));	/* Zs */
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (3), rf (3));	/* 1/Wc */
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (4), rf (5));	/* s */
+  add (V3D_QPU_A_STVPMV, D_M (V3D_QPU_WADDR_NOP), imm (5), rf (6));	/* t */
+  add (V3D_QPU_A_VPMWT, D_M (V3D_QPU_WADDR_NOP), none, none);
+  end_prog ();
+}
+
+static void
+gen_draw_fs (void)
+{
+  n = 0;
+  /* payload: rf0 W, rf1 centroid W, rf2 Z. ldvary writes its register
+     now and r5 (the C coefficient) an instruction later. */
+  struct v3d_qpu_instr *i = plain ();
+  i->sig.ldvary = true, i->sig_addr = 3;			/* s's */
+  plain ();
+  pair (V3D_QPU_A_OR, D_RF (5), acc (5), acc (5),		/* its C */
+	V3D_QPU_M_FMUL, D_RF (4), rf (3), rf (0));
+  i = add (V3D_QPU_A_FADD, D_RF (7), rf (4), rf (5));		/* s */
+  i->sig.ldvary = true, i->sig_addr = 6;			/* t's */
+  plain ();
+  pair (V3D_QPU_A_OR, D_RF (9), acc (5), acc (5),
+	V3D_QPU_M_FMUL, D_RF (8), rf (6), rf (0));
+  add (V3D_QPU_A_FADD, D_RF (10), rf (8), rf (9));		/* t */
+  plain ()->sig.wrtmuc = true;		/* configuration 0: the texture */
+  plain ()->sig.wrtmuc = true;		/* configuration 1: the sampler */
+  mul (V3D_QPU_M_MOV, D_M (V3D_QPU_WADDR_TMUT), rf (10), none);
+  mul (V3D_QPU_M_MOV, D_M (V3D_QPU_WADDR_TMUS), rf (7), none);	/* starts it */
+  /* a thread switch before the results, as Mesa does: a 2-way threaded
+     fragment shader that waited at ldtmu without one hung the GPU on
+     the Pi (0.40) */
+  plain ()->sig.thrsw = true;
+  plain ();
+  plain ();
+  ldtmu (11);
+  ldtmu (12);
+  if (with_marker)
+    marker ();
+  last_thrsw ();
+  mul (V3D_QPU_M_MOV, D_M (V3D_QPU_WADDR_TLB), rf (11), none);
+  mul (V3D_QPU_M_MOV, D_M (V3D_QPU_WADDR_TLB), rf (12), none);
+  end_prog ();
+}
+
+/* (0.40, for finding faults on the Pi) a marker: uniforms address,
+   value, write configuration; the value written there through the TMU */
+static void
+marker (void)
+{
+  ldunifrf (20);
+  ldunifrf (21);
+  add (V3D_QPU_A_OR, D_M (V3D_QPU_WADDR_TMUD), rf (21), rf (21));
+  mul (V3D_QPU_M_MOV, D_M (V3D_QPU_WADDR_TMUAU), rf (20), none);
+  add (V3D_QPU_A_TMUWT, D_M (V3D_QPU_WADDR_NOP), none, none);
+}
+
+/* (0.40, for finding faults on the Pi) the fragment shader writing its
+   two uniforms to the tile buffer: a constant colour, no lookup */
+static void
+gen_draw_fs_const (void)
+{
+  n = 0;
+  ldunifrf (11);
+  ldunifrf (12);
+  last_thrsw ();
+  mul (V3D_QPU_M_MOV, D_M (V3D_QPU_WADDR_TLB), rf (11), none);
+  mul (V3D_QPU_M_MOV, D_M (V3D_QPU_WADDR_TLB), rf (12), none);
+  end_prog ();
+}
+
+/* (0.40, faults) the varyings only: s, t as the colour's R, G (f16),
+   B and A from a uniform */
+static void
+vary_st (void)
+{
+  struct v3d_qpu_instr *i = plain ();
+  i->sig.ldvary = true, i->sig_addr = 3;
+  plain ();
+  pair (V3D_QPU_A_OR, D_RF (5), acc (5), acc (5), V3D_QPU_M_FMUL, D_RF (4), rf (3), rf (0));
+  i = add (V3D_QPU_A_FADD, D_RF (7), rf (4), rf (5));
+  i->sig.ldvary = true, i->sig_addr = 6;
+  plain ();
+  pair (V3D_QPU_A_OR, D_RF (9), acc (5), acc (5), V3D_QPU_M_FMUL, D_RF (8), rf (6), rf (0));
+  add (V3D_QPU_A_FADD, D_RF (10), rf (8), rf (9));
+}
+
+static void
+gen_draw_fs_vary (void)
+{
+  n = 0;
+  vary_st ();
+  add (V3D_QPU_A_VFPACK, D_RF (11), rf (7), rf (10));
+  ldunifrf (12);
+  last_thrsw ();
+  mul (V3D_QPU_M_MOV, D_M (V3D_QPU_WADDR_TLB), rf (11), none);
+  mul (V3D_QPU_M_MOV, D_M (V3D_QPU_WADDR_TLB), rf (12), none);
+  end_prog ();
+}
+
 int
 main (int argc, char **argv)
 {
@@ -703,12 +887,79 @@ main (int argc, char **argv)
 	return 1;
     }
   fclose (f);
+
+  /* (0.40) the draw's three programs */
+  if (argc > 3)
+    {
+      f = fopen (argv[3], "w");
+      if (!f)
+	return 1;
+      fprintf (f, "/* v3d_draw_prog.h: made by tools/qpu/mkscale (Mesa's QPU packer),\n"
+		  "   V3D 4.2. PRESENT's scaling as a draw (0.40): the coordinate,\n"
+		  "   vertex and fragment shaders, described in tools/qpu/mkscale.c. */\n");
+      gen_draw_cs ();
+      if (emit (f, "v3d_draw_cs"))
+	return 1;
+      gen_draw_vs ();
+      if (emit (f, "v3d_draw_vs"))
+	return 1;
+      gen_draw_fs ();
+      if (emit (f, "v3d_draw_fs"))
+	return 1;
+      gen_draw_fs_const ();
+      if (emit (f, "v3d_draw_fs_const"))
+	return 1;
+      with_marker = 1;
+      gen_draw_cs ();
+      if (emit (f, "v3d_draw_cs_mark"))
+	return 1;
+      gen_draw_vs ();
+      if (emit (f, "v3d_draw_vs_mark"))
+	return 1;
+      gen_draw_fs ();
+      if (emit (f, "v3d_draw_fs_mark"))
+	return 1;
+      with_marker = 0;
+      gen_draw_fs_vary ();
+      if (emit (f, "v3d_draw_fs_vary"))
+	return 1;
+      fclose (f);
+    }
+  return 0;
+}
+
+/* (0.40) a threaded fragment shader must switch threads between starting
+   a lookup and reading its results: waiting at ldtmu without a switch hung
+   the GPU on the Pi (the host simulator doesn't run fragment shaders) */
+static int
+check_fs (const char *name)
+{
+  int pending = 0;
+  for (int k = 0; k < n; k++)
+    {
+      const struct v3d_qpu_instr *i = &prog[k];
+      if (i->sig.thrsw)
+	pending = 0;
+      if (i->sig.ldtmu && pending)
+	{
+	  fprintf (stderr, "mkscale: %s: instruction %d: ldtmu with no thread switch "
+		   "since the lookup\n", name, k);
+	  return 1;
+	}
+      if ((i->alu.add.op != V3D_QPU_A_NOP && i->alu.add.magic_write
+	   && v3d_qpu_magic_waddr_is_tmu (&dev, i->alu.add.waddr))
+	  || (i->alu.mul.op != V3D_QPU_M_NOP && i->alu.mul.magic_write
+	      && v3d_qpu_magic_waddr_is_tmu (&dev, i->alu.mul.waddr)))
+	pending = 1;
+    }
   return 0;
 }
 
 static int
 emit (FILE *f, const char *name)
 {
+  if (strstr (name, "_fs") && check_fs (name))
+    return 1;
   fprintf (f, "static const uint64_t %s[] = {\n", name);
   for (int k = 0; k < n; k++)
     {

@@ -316,7 +316,7 @@ class Pi4(Machine):
                     i = (r[1] - a["base"]) // 4096
                     if 0 <= i < a["pages"] and i in a["mapped"]:
                         pa = a["claimed"][a["mapped"][i]] + (r[1] & 4095)
-                        out(0, pa)
+                        out(0, pa & 0xFFFFFFFF)
                         out(1, pa >> 32)
                         return
                 return self._fail(number, 0xFC, "bad address")
@@ -485,12 +485,18 @@ class Pi4(Machine):
                 if page == 0xFFFFFFFF:
                     check(idx not in a["mapped"].values(), "a mapped page isn't released")
                     a["claimed"].pop(idx, None)
+                    a.setdefault("any_idx", set()).discard(idx)     # (0.40)
                     a["releases"] = a.get("releases", 0) + 1     # (0.26)
                 else:
                     check(flags & (1 << 15), "pages are locked")
-                    if page == 0xFFFFFFFE:      # the kernel picks: low memory
+                    if page == 0xFFFFFFFE and getattr(self, "kernel_high", False):
+                        # (0.40) the kernel picks: above 1 GB (as on the Pi)
+                        pa = 0x180000000 + ((idx * 7919) % 50000) * 4096
+                        a.setdefault("any_idx", set()).add(idx)
+                    elif page == 0xFFFFFFFE:    # the kernel picks: low memory
                         pa = 0x08000000 + ((idx * 7919) % 50000) * 4096
                         a["any"] = a.get("any", 0) + 1
+                        a.setdefault("any_idx", set()).add(idx)
                     else:
                         pa = page * 4096
                     a["claimed"][idx] = pa
@@ -559,7 +565,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 39 and out[8] != 0, "version 0.39, statistics in r8")
+    check(out[0] == 40 and out[8] != 0, "version 0.40, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -670,7 +676,16 @@ def main():
     pas = [bo_area["claimed"][bo_area["mapped"][(offset >> 12) + i]] for i in range(5)]
     check(all(x >= GB for x in pas) and pas == [pas[0] + 4096 * i for i in range(5)],
           "a small BO's pages are above 1 GB, in a run (0.12)")
-    check(not bo_area.get("any"), "none was left to the kernel")
+    check(not bo_area.get("any_idx"), "none was left to the kernel (0.40: its low pages given back)")
+    m.kernel_high = True                            # (0.40) the kernel's pages above 1 GB
+    ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 8192, 0, 0, 0))
+    qh, qoff = struct.unpack("<IIII", b)[2], struct.unpack("<IIII", b)[3]
+    qpas = [bo_area["claimed"][bo_area["mapped"][(qoff >> 12) + i]] for i in range(2)]
+    check(ret == 0 and len(bo_area.get("any_idx", ())) == 2 and all(x >= GB for x in qpas),
+          "(0.40) a small BO takes the kernel's pages when they're above 1 GB")
+    check(bytes(m.uc.mem_read(bo_area["base"] + qoff, 16)) == b"\0" * 16, "(0.40) and it's zeroed")
+    ret, _ = ioctl(R["IOCTL_GEM_CLOSE"], struct.pack("<II", qh, 0))
+    m.kernel_high = False
 
     ret, b = ioctl(R["IOCTL_SYNCOBJ_CREATE"], struct.pack("<II", 0, 0))
     sync = struct.unpack("<II", b)[0]
@@ -733,6 +748,13 @@ def main():
     ret, b = ioctl(R["IOCTL_MMAP_BO"], struct.pack("<IIQ", ih, 0, 0))
     check(ret == 0 and struct.unpack("<IIQ", b)[2] == UMEM + 0x1000, "MMAP_BO gives its own address")
     check((ioff >> 12) not in bo_area["mapped"], "and no buffer-area page was taken for it")
+    # (0.40) the two promises are taken (and cleaned once, now); others refused
+    ret2, b2 = ioctl(R["IOCTL_IMPORT_MEMORY"], struct.pack("<QIIII", UMEM + 0x5000, 0x1000, 0, 0, 6))
+    check(ret2 == 0, "(0.40) IMPORT_MEMORY with NO_CPU_WRITES | NO_CPU_READS accepted")
+    if ret2 == 0:
+        ioctl(R["IOCTL_GEM_CLOSE"], struct.pack("<II", struct.unpack("<QIIII", b2)[2], 0))
+    ret2, b2 = ioctl(R["IOCTL_IMPORT_MEMORY"], struct.pack("<QIIII", UMEM + 0x5000, 0x1000, 0, 0, 8))
+    check(ret2 == -22, "(0.40) an unknown import flag refused")
     # (0.23) the OS moves one of the imported pages: no job starts between
     # Service_PagesUnsafe64 and Service_PagesSafe64, then the GPU's MMU
     # points at the page's new place. The 32-bit pair inside is ignored.
@@ -816,7 +838,8 @@ def main():
     lh, loff = struct.unpack("<IIII", b)[2], struct.unpack("<IIII", b)[3]
     pas = [bo_area["claimed"][bo_area["mapped"][(loff >> 12) + i]] for i in range(100)]
     hi_n = sum(x >= GB for x in pas)
-    check(ret == 0 and 16 <= hi_n <= 40 and bo_area.get("any") == 100 - hi_n
+    kern = sum(bo_area["mapped"][(loff >> 12) + i] in bo_area.get("any_idx", ()) for i in range(100))
+    check(ret == 0 and 16 <= hi_n <= 40 and kern == 100 - hi_n
           and all(x >= GB for x in pas[:hi_n]),
           "high memory short: %d pages above 1 GB, the rest from the kernel" % hi_n)
     check(bytes(m.uc.mem_read(bo_area["base"] + loff + 99 * 4096, 16)) == b"\0" * 16,
@@ -1422,6 +1445,7 @@ def test_038_scale(data):
     m.screen_da_flags = 1 << 5 | 1 << 4
     mod = Module(m, data, 0x20010000)
     check(initialise(mod, "NoWFI") is None, "(0.38) loads")
+    mod.command("V3DRender", "scale compute", 2)     # (0.40) 0.38's way
     out, e = mod.swi(1, {0: 0})
     f = out[0]
     A = SCRATCH + 0x8000
@@ -1481,10 +1505,110 @@ def test_038_scale(data):
     m.finish(R["INT_CSDDONE"])
     m.output = ""
     mod.command("V3DRender")
-    check("1 scaled)" in m.output, "(0.38) *V3DRender counts it:\n%s" % [l for l in m.output.splitlines() if "resent" in l])
+    check("1 scaled, 0 rectangles drawn, scaling by compute)" in m.output, "(0.38) *V3DRender counts it:\n%s" % [l for l in m.output.splitlines() if "resent" in l])
     mod.swi(2, {0: f})
     err = mod.finalise()
     check(err is None and not m.areas, "(0.38) finalised")
+
+
+def test_040_draw(data):
+    """(0.40) The scaled present drawn: a bin job and a render job per
+    rectangle, the shaders in their buffer, the bin list's draw, its
+    shader record and vertices, the store to the screen"""
+    import re
+    FS = 0x3E000000
+    m = Pi4()
+    m.vdu = {0: 0, 3: 0xFFFFFFFF, 9: 5, 6: 7680, 11: 1919, 12: 1079, 148: 0xFE000000,
+             0x94: 0xFE000000, 0x95: 0xFE000000, 0x96: 7680 * 1080}
+    m.fs = (FS, 16 << 20)
+    m.screen_map = (0xFE000000, FS, 16 << 20)
+    m.screen_flags = 0
+    m.screen_da_flags = 1 << 5 | 1 << 4
+    mod = Module(m, data, 0x20010000)
+    check(initialise(mod, "NoWFI") is None, "(0.40) loads")
+    mod.command("V3DRender", "scale draw", 2)        # (0.40: compute is the default)
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    A = SCRATCH + 0x8000
+
+    def io(req, payload):
+        m.uc.mem_write(A, payload)
+        o, e2 = mod.swi(3, {0: f, 1: req, 2: A})
+        return o[0] - (1 << 32) if o[0] & 0x80000000 else o[0]
+    m.uc.mem_write(A, struct.pack("<IIII", 320 * 200 * 4, 0, 0, 0))
+    mod.swi(3, {0: f, 1: R["IOCTL_CREATE_BO"], 2: A})
+    _, _, h, off = struct.unpack("<IIII", bytes(m.uc.mem_read(A, 16)))
+    RECTS = A + 0x200
+    m.uc.mem_write(RECTS, struct.pack("<12i", 100, 50, 640, 400, 0, 0, 1900, 1070, 100, 100, 0, 0))
+    n = len(m.started)
+    check(io(R["IOCTL_PRESENT"], struct.pack("<8IQIIII", h, 0x34324241, 9 | 16, 320, 200, 200,
+                                              2, 0, RECTS, 0, 0, 640, 400)) == 0,
+          "(0.40) a scaled present, bilinear, two rectangles")
+    st = m.started[n:]
+    check([s[0] for s in st] == ["bin"], "(0.40) the first rectangle's bin job started: %s" % st)
+    area = [a for a in m.areas.values() if a["name"] == "V3DRender buffers"][0]
+    base = area["base"]
+    bcl = bytes(m.uc.mem_read(base + st[0][1], st[0][2] - st[0][1]))
+    ops = []
+    i = 0
+    L = {119: 2, 120: 9, 19: 1, 92: 5, 6: 1, 107: 9, 96: 4, 108: 9, 110: 9, 111: 9, 109: 9, 83: 2, 87: 5,
+         97: 1, 99: 1, 88: 1, 91: 5, 71: 2, 64: 5, 36: 10, 4: 1}
+    while i < len(bcl) and bcl[i] in L:
+        ops.append(bcl[i])
+        i += L[bcl[i]]
+    check(i == len(bcl) and ops[0] == 119 and ops[-3:] == [64, 36, 4],
+          "(0.40) the bin list: %s" % ops)
+    tb = bcl[2:11]
+    w = int.from_bytes(tb[5:7], "little") + 1       # (tb[0] is the opcode)
+    hh = int.from_bytes(tb[7:9], "little") + 1
+    check((w, hh) == (640, 400), "(0.40) the frame is the rectangle: %dx%d" % (w, hh))
+    gi = bcl.index(bytes([64]), len(bcl) - 16)
+    gw = int.from_bytes(bcl[gi + 1:gi + 5], "little")
+    rec = bytes(m.uc.mem_read(base + (gw & ~31), 68))
+    check(gw & 31 == 2 and rec[3] == 2, "(0.40) the shader record: two attributes, two varyings")
+    code = struct.unpack("<3I", rec[12:16] + rec[20:24] + rec[28:32])
+    progs = {}
+    for name in ("cs", "vs", "fs"):
+        txt = open("core/v3d_draw_prog.h").read().split("v3d_draw_%s[]" % name)[1].split("};")[0]
+        progs[name] = [int(x, 16) for x in re.findall(r"0x([0-9a-f]{16})ull", txt)]
+    for name, c in zip(("fs", "vs", "cs"), code):
+        words = struct.unpack("<%dQ" % len(progs[name]), bytes(m.uc.mem_read(base + (c & ~7), 8 * len(progs[name]))))
+        flags = 5 if name == "fs" else 6        # (the fragment shader is four-way threaded)
+        check(list(words) == progs[name] and c & 7 == flags, "(0.40) the %s shader in its buffer" % name)
+    xy = struct.unpack("<8I", bytes(m.uc.mem_read(base + int.from_bytes(rec[36:40], "little"), 32)))
+    stc = struct.unpack("<8f", bytes(m.uc.mem_read(base + int.from_bytes(rec[52:56], "little"), 32)))
+    check(xy == (0, 0, 640 << 8, 0, 0, 400 << 8, 640 << 8, 400 << 8), "(0.40) the vertices: %s" % (xy,))
+    check(stc == (0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0), "(0.40) the texture's corners: %s" % (stc,))
+    u = struct.unpack("<2I", bytes(m.uc.mem_read(base + int.from_bytes(rec[16:20], "little"), 8)))
+    tsr = int.from_bytes(bytes(m.uc.mem_read(base + (u[0] & ~31), 24)), "little")
+    check(u[0] & 3 == 3 and tsr & 0xFFFFFFFF == off and (tsr >> 100) & 0x7F == 4,
+          "(0.40) the lookup's records: %s" % [hex(x) for x in u])
+    m.finish(R["INT_FLDONE"])
+    st = m.started[n:]
+    check([s[0] for s in st] == ["bin", "render"], "(0.40) then its render job: %s" % st)
+    rcl = bytes(m.uc.mem_read(base + st[1][1], st[1][2] - st[1][1]))
+    check(rcl[0] == 121 and rcl[-1] == 13 and bytes([20]) in rcl, "(0.40) the render list")
+    gi = rcl.index(bytes([20]), 60)
+    gen0 = int.from_bytes(rcl[gi + 1:gi + 5], "little")
+    gen = bytes(m.uc.mem_read(base + gen0, 40))
+    si = gen.index(bytes([29]))
+    sg = int.from_bytes(gen[si + 1:si + 9], "little")
+    dst = int.from_bytes(gen[si + 9:si + 13], "little")
+    scr = [a for a in m.areas.values()]
+    check((sg >> 12) & 63 == 27 and (sg >> 28) & 0xFFFFF == 7680 and (sg >> 4) & 7 == 0,
+          "(0.40) the store: RGBA8, raster, the screen's stride: %x" % sg)
+    m.finish(R["INT_FRDONE"])
+    st = m.started[n:]
+    check([s[0] for s in st] == ["bin", "render", "bin"], "(0.40) the next rectangle's bin job after it: %s" % st)
+    m.finish(R["INT_FLDONE"])
+    m.finish(R["INT_FRDONE"])
+    m.output = ""
+    mod.command("V3DRender")
+    check("1 scaled, 2 rectangles drawn, scaling by drawing)" in m.output,
+          "(0.40) *V3DRender counts them: %s" % [l for l in m.output.splitlines() if "resent" in l])
+    mod.command("V3DRender", "scale bad", 2)
+    mod.swi(2, {0: f})
+    check(mod.finalise() is None and not m.areas, "(0.40) finalised")
 
 
 def test_035_first_use(data):
@@ -1748,7 +1872,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.39: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.40: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])
@@ -1874,6 +1998,7 @@ try:
     test_036_closedown(open(sys.argv[1], "rb").read())
     test_038_scale(open(sys.argv[1], "rb").read())
     test_039_grow(open(sys.argv[1], "rb").read())
+    test_040_draw(open(sys.argv[1], "rb").read())
 except (EmuError, UcError) as e:
     failures += 1
     print("FAIL:", e, "(after:", last_what[0], ")")

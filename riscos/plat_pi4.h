@@ -30,6 +30,8 @@ extern struct v3d_dev *pi4_poll;	/* (0.27) NoIRQ: waits poll this device */
 extern uint32_t pi4_area_mb;	/* the BO area asked for (0.09); (0.39) the most it grows to */
 uint32_t pi4_area_made (uint32_t *kb);
 extern uint32_t pi4_piece_mb;
+extern uint64_t pi4_find_ns, pi4_claim_ns, pi4_map_ns;
+extern uint32_t pi4_small_quick, pi4_small_low;	/* (0.40) */
 uint64_t pi4_pt_pa (void);
 oserror *pi4_arm_clock (uint32_t *hz, uint32_t *max_hz);
 void pi4_cache_init (void);		/* (0.15) the kernel's whole-cache ARMops */

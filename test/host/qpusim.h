@@ -32,4 +32,9 @@ float qpusim_f16_to_f32 (uint16_t h);
    v3d_get_uif_pixel_offset): cpp 2 or 4, padded_h its padded height */
 uint32_t qpusim_uif_offset (uint32_t cpp, uint32_t padded_h, uint32_t x, uint32_t y, int do_xor);
 
+/* (0.40) one 16-bit lookup (two words: R | G << 16, B | A << 16) at
+   (s, t), with the configurations p0 and p1; 0, or -1 with why set */
+int qpusim_lookup (uint32_t p0, uint32_t p1, float s, float t, qpusim_mem mem,
+		   uint32_t words[2], char *why, unsigned why_len);
+
 #endif

@@ -41,6 +41,7 @@
 #include "v3d.h"
 #include "v3d_scale.h"
 #include "v3d_scale_prog.h"
+#include "v3d_draw_prog.h"
 
 #define CL_BYTES (256u * 1024u)
 #define SLOT_BYTES ((CL_BYTES - 64u) / V3D_PRESENT_SLOTS & ~63u)
@@ -81,6 +82,14 @@ static int
 ioctl_ (struct v3d_dev *v3d, int f, uint32_t request, void *arg)
 {
   return v3d_ioctl (v3d, f, request, arg);
+}
+
+static void
+copy_prog (uint8_t *to, const uint64_t *prog, uint32_t bytes)
+{
+  const uint8_t *from = (const uint8_t *) prog;
+  for (uint32_t i = 0; i < bytes; i++)
+    to[i] = from[i];
 }
 
 static int
@@ -125,6 +134,30 @@ start (struct v3d_dev *v3d)
   plat_barrier ();
   p->code_handle = k.handle;
   p->code_gpu = k.offset;
+  /* (0.40) the scaling draw's shaders: coordinate at 0, vertex at 256,
+     fragment at 512 */
+  struct drm_v3d_create_bo d = { .size = 4096 };
+  ret = ioctl_ (v3d, f, DRM_IOCTL_V3D_CREATE_BO, &d);
+  if (ret)
+    {
+      p->file = -1;
+      v3d_close (v3d, f);
+      return ret;
+    }
+  code = v3d_bo_cpu (v3d, v3d->files[f].handles[d.handle]);
+  copy_prog (code, v3d_draw_cs, sizeof v3d_draw_cs);
+  copy_prog (code + 256, v3d_draw_vs, sizeof v3d_draw_vs);
+  copy_prog (code + 512, v3d_draw_fs, sizeof v3d_draw_fs);
+  copy_prog (code + 768, v3d_draw_fs_const, sizeof v3d_draw_fs_const);
+  copy_prog (code + 1024, v3d_draw_cs_mark, sizeof v3d_draw_cs_mark);
+  copy_prog (code + 1280, v3d_draw_vs_mark, sizeof v3d_draw_vs_mark);
+  copy_prog (code + 1536, v3d_draw_fs_mark, sizeof v3d_draw_fs_mark);
+  copy_prog (code + 1792, v3d_draw_fs_vary, sizeof v3d_draw_fs_vary);
+  plat_barrier ();
+  p->draw_code_handle = d.handle;
+  p->draw_code_gpu = d.offset;
+  p->bin_handle = p->bin_bytes = 0;
+  p->draw_last.seq = 0;
   return 0;
 }
 
@@ -134,6 +167,8 @@ forget (struct v3d_present *p)
   p->file = -1;
   p->cl_cpu = 0;
   p->code_handle = 0;
+  p->draw_code_handle = p->bin_handle = p->bin_bytes = 0;	/* (0.40) */
+  p->draw_last.seq = 0;
   p->scr_handle = p->stage_handle = 0;
   p->scr_bytes = p->stage_bytes = 0;
 }
@@ -504,6 +539,369 @@ present_scaled (struct v3d_dev *v3d, int f, const struct drm_riscos_present *a,
   return 0;
 }
 
+/* ---- (0.40) scaling drawn ------------------------------------------
+
+   0.38's compute job writes the screen through the TMU, which on the Pi
+   4 runs at about half the speed of the tile buffer's stores (writes
+   only: 2 ms for 1600x1000, the plain present's loads and stores 2.3 ms
+   together), and its lookups and writes don't overlap. So the scaled
+   rectangle is drawn instead, as Mesa draws: a bin job puts one
+   rectangle (a triangle strip of four vertices, placed here) into the
+   tiles, and a render job shades it with the source as a texture (the
+   same texture and sampler records as the compute job's) and stores
+   each tile to the screen as a plain present does. The frame is the
+   rectangle; the store stops at its edges. The shaders, made by
+   tools/qpu/mkscale, are in v3d_draw_prog.h.
+
+   One bin buffer (tile state, then tile memory) serves every draw, so
+   each bin job waits for the last draw's render job. */
+
+#define DRAW_JOB_BYTES 2048u
+#define DRAW_BLOCK 64u			/* the tile lists' first blocks (Mesa's: 64 bytes) */
+
+struct pk { uint8_t *p; uint32_t n; };
+struct pf { uint32_t start, size; uint64_t value; };
+
+/* a packet: the opcode, then its fields at their bits (as Mesa's
+   packers, v3d_packet.xml; minus_one fields given already less one) */
+static void
+pk (struct pk *c, uint8_t op, uint32_t bytes, const struct pf *f, int nf)
+{
+  uint8_t b[16];
+  b[0] = op;
+  for (uint32_t i = 1; i < bytes; i++)
+    b[i] = 0;
+  for (int k = 0; k < nf; k++)
+    for (uint32_t i = 0; i < f[k].size; i++)
+      if ((f[k].value >> i) & 1)
+	b[1 + (f[k].start + i) / 8] |= (uint8_t) (1u << ((f[k].start + i) % 8));
+  for (uint32_t i = 0; i < bytes; i++)
+    c->p[c->n + i] = b[i];
+  c->n += bytes;
+}
+#define PK(c, op, bytes, ...) \
+  do { const struct pf _f[] = { { 0, 0, 0 }, __VA_ARGS__ }; \
+       pk (c, op, bytes, _f, (int) (sizeof _f / sizeof _f[0])); } while (0)
+#define PK0(c, op) pk (c, op, 1, 0, 0)
+
+static void
+put32 (uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t) v, p[1] = (uint8_t) (v >> 8), p[2] = (uint8_t) (v >> 16), p[3] = (uint8_t) (v >> 24);
+}
+
+/* a / b as a float's bits, rounded to nearest (a < 2^24, 0 < b < 2^24;
+   no floating point in the module) */
+uint32_t
+v3d_f32_ratio (uint32_t a, uint32_t b)
+{
+  if (!a || !b)
+    return 0;
+  /* q = a * 2^k / b with 2^24 <= q < 2^25 (one bit more, for rounding) */
+  int k = 0;
+  uint64_t num = a, den = b;
+  while (num < den << 24)
+    num <<= 1, k++;
+  while (num >= den << 25)
+    den <<= 1, k--;
+  uint64_t q = 0, r = num;
+  for (int i = 25; i >= 0; i--)
+    if (r >= den << i)
+      r -= den << i, q |= 1ull << i;
+  /* q has 25 significant bits: round to 24 */
+  uint32_t m = (uint32_t) ((q + 1) >> 1);
+  int e = 24 - k;			/* a / b = m * 2^(1-k) = 1.f * 2^(24-k) */
+  if (m >= 1u << 24)
+    m >>= 1, e++;
+  return (uint32_t) (e + 127) << 23 | (m & 0x7FFFFF);
+}
+
+/* the binner's buffer, at least `bytes` (grown in MB; jobs using the
+   old one keep it, and the next bin job waits for the last render) */
+static int
+bin_buffer (struct v3d_dev *v3d, uint32_t bytes)
+{
+  struct v3d_present *p = &v3d->present;
+  if (p->bin_handle && bytes <= p->bin_bytes)
+    return 0;
+  close_handle (v3d, &p->bin_handle);
+  p->bin_bytes = 0;
+  struct drm_v3d_create_bo c = { .size = (bytes + 0xFFFFF) & ~0xFFFFFu };
+  int ret = ioctl_ (v3d, p->file, DRM_IOCTL_V3D_CREATE_BO, &c);
+  if (ret)
+    return ret;
+  p->bin_handle = c.handle;
+  p->bin_gpu = c.offset;
+  p->bin_bytes = c.size;
+  return 0;
+}
+
+/* one rectangle's lists, records and data into m (GPU address at): the
+   bin list's and render list's extents, or 0 if they don't fit */
+struct draw
+{
+  uint32_t w, h;			/* the rectangle (the frame) */
+  uint32_t s0, s1, t0, t1;		/* the texture's coordinates at its edges (float bits) */
+  uint32_t screen;			/* its first pixel on the screen */
+  uint64_t sg64;			/* the store's General word */
+  uint32_t code, tile_alloc, tile_state;
+  uint32_t bcl, bcl_end, rcl, rcl_end;
+  uint32_t debug;			/* *V3DRender scale draw <n>: DRAW_* */
+};
+
+/* variants, to find faults on the Pi: a constant colour instead of the
+   lookup (magenta); the viewport's centre at the frame's (Mesa's, the
+   vertices about it) with clipping on; clipping on alone */
+#define DRAW_CONST 1u
+#define DRAW_CENTRED 2u
+#define DRAW_CLIP 4u
+#define DRAW_HANG 16u			/* the render job waits for ever: reset, *V3DDump */
+#define DRAW_MARK 32u			/* each shader writes a marker at +0x7C0 (C5, 5E, F5) */
+#define DRAW_HANG_END 64u		/* the render job waits at its end: reset, *V3DDump */
+#define DRAW_VARY 128u			/* fragment: the varyings as the colour */
+#define DRAW_2WAY 256u			/* fragment: two threads a QPU, not four */
+
+static int
+draw_lists (uint8_t *m, uint32_t at, struct draw *d)
+{
+  /* (the attribute records follow the shader record's 36 bytes
+     straight on, as Mesa emits them) */
+  enum { TSR = 0, SAMPLER = 64, REC = 128, ATTR = REC + 36, DEFAULTS = 224, XY = 256, ST = 288,
+	 UNIF = 320, GEN = 384, BCL = 448, RCL = 640 };
+  uint32_t tx = (d->w + TILE - 1) / TILE, ty = (d->h + TILE - 1) / TILE;
+
+  /* the shader record (GL Shader State Record, 4.1/4.2): two varyings;
+     each shader's VPM segments one sector, shared input and output; the
+     coordinate and vertex shaders single segment (start in the final
+     thread section), the fragment shader not; NaNs propagated (Mesa's) */
+  uint8_t *r = m + REC;
+  for (int i = 0; i < 128; i++)		/* the records and the default attributes */
+    r[i] = 0;
+  r[3] = 2;				/* varyings in the fragment shader */
+  r[4] = 1, r[5] = 1, r[6] = 1, r[7] = 1;	/* CS out, CS in, VS out, VS in: one sector */
+  put32 (r + 8, at + DEFAULTS);
+  if (d->debug & (DRAW_CENTRED | DRAW_CLIP))
+    r[0] = 2;				/* enable clipping */
+  int mk = (d->debug & DRAW_MARK) != 0;
+  put32 (r + 12, (d->code + (mk ? 1536 : (d->debug & DRAW_CONST) ? 768
+			     : (d->debug & DRAW_VARY) ? 1792 : 512)) | 4
+	 | ((d->debug & (DRAW_2WAY | DRAW_MARK)) ? 0 : 1));	/* fragment: NaNs, four threads (it
+					   uses rf0-12; the marker rf20-21 needs two); not its final section: see mkscale */
+  put32 (r + 16, at + UNIF);
+  put32 (r + 20, (d->code + (mk ? 1280 : 256)) | 6);	/* vertex */
+  put32 (r + 24, at + UNIF + 20);
+  put32 (r + 28, (d->code + (mk ? 1024 : 0)) | 6);	/* coordinate */
+  put32 (r + 32, at + UNIF + 32);
+  if (mk)				/* the markers' uniforms: address, value, write */
+    {
+      static const uint32_t v[3] = { 0xC5C5C5C5u, 0x5E5E5E5Eu, 0xF5F5F5F5u };
+      for (int i = 0; i < 3; i++)	/* (the fragment shader's after its lookup's two) */
+	{
+	  uint8_t *u = m + UNIF + (i == 0 ? 32 : i == 1 ? 20 : 8);
+	  put32 (u, at + 0x7C0 + 4 * (uint32_t) i);
+	  put32 (u + 4, v[i]);
+	  put32 (u + 8, 0xFFFFFFFFu);
+	  put32 (m + 0x7C0 + 4 * i, 0);
+	}
+    }
+  /* the attributes: 0 Xs, Ys (ints, read by both), 1 s, t (floats, the
+     vertex shader's) */
+  uint8_t *a = m + ATTR;
+  put32 (a, at + XY);
+  a[4] = 2 | 6 << 2 | 1 << 5 | 1 << 7;	/* vec2, int, signed, read as int */
+  a[5] = 2 | 2 << 4;
+  put32 (a + 8, 8);
+  put32 (a + 12, 0xFFFFFF);
+  put32 (a + 16, at + ST);
+  a[20] = 2 | 2 << 2;			/* vec2, float */
+  a[21] = 0 | 2 << 4;
+  put32 (a + 24, 8);
+  put32 (a + 28, 0xFFFFFF);
+  /* the vertices: a strip, top left, top right, bottom left, bottom right */
+  uint32_t X = d->w << 8, Y = d->h << 8, x0 = 0, y0 = 0;
+  if (d->debug & DRAW_CENTRED)
+    x0 = -(d->w << 7), y0 = -(d->h << 7), X += x0, Y += y0;
+  uint32_t xy[8] = { x0, y0, X, y0, x0, Y, X, Y };
+  uint32_t st[8] = { d->s0, d->t0, d->s1, d->t0, d->s0, d->t1, d->s1, d->t1 };
+  for (int i = 0; i < 8; i++)
+    {
+      put32 (m + XY + 4 * i, xy[i]);
+      put32 (m + ST + 4 * i, st[i]);
+    }
+  /* the fragment shader's uniforms: the lookup's two configurations */
+  put32 (m + UNIF, (at + TSR) | 3);	/* two words back (16-bit RGBA) */
+  put32 (m + UNIF + 4, at + SAMPLER);
+  if (d->debug & DRAW_CONST)
+    put32 (m + UNIF, 0x3C00u), put32 (m + UNIF + 4, 0x3C003C00u);	/* R 1, G 0; B 1, A 1 */
+  if (d->debug & DRAW_VARY)
+    put32 (m + UNIF, 0x3C003C00u);	/* B 1, A 1 */
+
+  /* the generic tile list (v3d_rcl_emit_generic_per_tile_list) */
+  struct pk g = { m + GEN, 0 };
+  PK0 (&g, 125);			/* Tile Coordinates Implicit */
+  PK0 (&g, 26);				/* End of Loads: the rectangle covers the tile */
+  PK (&g, 56, 2, { 0, 6, 2 });		/* Prim List Format: triangles */
+  PK (&g, 54, 5, { 0, 32, 0 });		/* Set InstanceID */
+  PK (&g, 21, 2, { 0, 8, 0 });		/* Branch to Implicit Tile List */
+  PK (&g, 29, 13, { 0, 32, (uint32_t) d->sg64 }, { 32, 32, (uint32_t) (d->sg64 >> 32) },
+      { 64, 32, d->screen });		/* Store Tile Buffer General: the screen */
+  PK0 (&g, 27);				/* End of Tile Marker */
+  PK0 (&g, 18);				/* Return from Sub-list */
+  if (g.n > BCL - GEN)
+    return 0;
+
+  /* the bin list (v3d_start_binning, v3d_emit_state, the draw) */
+  struct pk b = { m + BCL, 0 };
+  PK (&b, 119, 2, { 0, 8, 0 });		/* Number of Layers: 1 */
+  PK (&b, 120, 9, { 2, 2, 0 }, { 4, 2, 0 }, { 8, 4, 0 }, { 12, 2, 0 },
+      { 32, 16, d->w - 1 }, { 48, 16, d->h - 1 });	/* Tile Binning Mode Cfg */
+  PK0 (&b, 19);				/* Flush VCD Cache */
+  PK (&b, 92, 5, { 0, 32, 0 });		/* Occlusion Query Counter: none */
+  PK0 (&b, 6);				/* Start Tile Binning */
+  PK (&b, 107, 9, { 0, 16, 0 }, { 16, 16, 0 }, { 32, 16, d->w }, { 48, 16, d->h });	/* Clip Window */
+  /* Cfg Bits: both faces; the depth test ALWAYS (Mesa's with depth off:
+     0, NEVER, failed every fragment on the Pi, though nothing is
+     written to depth) */
+  PK (&b, 96, 4, { 0, 1, 1 }, { 1, 1, 1 }, { 12, 3, 7 });
+  if (d->debug & DRAW_CENTRED)		/* Viewport Offset: the centre, in 1/256 */
+    PK (&b, 108, 9, { 0, 22, d->w << 7 }, { 32, 22, d->h << 7 });
+  else
+    PK (&b, 108, 9, { 0, 32, 0 });	/* Viewport Offset 0, 0 */
+  PK (&b, 110, 9, { 0, 32, v3d_f32_ratio (d->w << 7, 1) }, { 32, 32, v3d_f32_ratio (d->h << 7, 1) });
+  PK (&b, 111, 9, { 0, 32, 0x3F000000 }, { 32, 32, 0x3F000000 });	/* Z scale, offset 0.5 */
+  PK (&b, 109, 9, { 0, 32, 0 }, { 32, 32, 0x3F800000 });	/* Z min 0, max 1 */
+  PK (&b, 83, 2, { 0, 8, 0 });		/* Blend Enables: none */
+  PK (&b, 87, 5, { 0, 32, 0 });		/* Color Write Masks: all written */
+  PK0 (&b, 97);				/* Zero All Flat Shade Flags */
+  PK0 (&b, 99);				/* Zero All Non-perspective Flags */
+  PK0 (&b, 88);				/* Zero All Centroid Flags */
+  PK (&b, 91, 5, { 0, 4, 0xF }, { 16, 16, 0x3F80 });	/* Sample State: all, coverage 1 */
+  PK (&b, 71, 2, { 0, 4, 2 }, { 4, 4, 2 });	/* VCM Cache Size */
+  PK (&b, 64, 5, { 0, 32, (at + REC) | 2 });	/* GL Shader State: two attributes */
+  PK (&b, 36, 10, { 0, 8, 5 }, { 8, 32, 4 }, { 40, 32, 0 });	/* Vertex Array Prims: a strip of 4 */
+  PK0 (&b, 4);				/* Flush */
+  if (b.n > RCL - BCL)
+    return 0;
+  d->bcl = at + BCL;
+  d->bcl_end = at + BCL + b.n;
+
+  /* the render list (v3d_emit_rcl): one 32bpp 8-bit render target */
+  struct pk c = { m + RCL, 0 };
+  if (d->debug & DRAW_HANG)
+    PK0 (&c, 8);			/* Wait on Semaphore */
+  PK (&c, 121, 9, { 0, 4, 0 }, { 4, 4, 0 }, { 8, 16, d->w }, { 24, 16, d->h },
+      { 40, 2, 0 }, { 46, 1, 1 });	/* Tile Rendering Mode Cfg: common; early Z off */
+  PK (&c, 121, 9, { 0, 4, 3 }, { 4, 4, 0 }, { 8, 32, 0 });	/* clear colours */
+  PK (&c, 121, 9, { 0, 4, 1 }, { 4, 2, 0 }, { 6, 4, 2 }, { 10, 2, 0 });	/* colour: RGBA8 */
+  PK (&c, 121, 9, { 0, 4, 2 }, { 8, 8, 0 }, { 16, 32, 0x3F800000 });	/* Z/S clear values */
+  PK (&c, 126, 2, { 0, 2, 0 }, { 2, 1, 1 });	/* first blocks 64 bytes, auto-chained */
+  PK (&c, 123, 5, { 6, 26, d->tile_alloc >> 6 });
+  uint32_t sw = 1, sh = 1, fw, fh;
+  for (;;)
+    {
+      fw = udiv (tx + sw - 1, sw);
+      fh = udiv (ty + sh - 1, sh);
+      if (fw < 256 && fh < 256 && fw * fh <= 256)
+	break;
+      if (sw < sh)
+	sw++;
+      else
+	sh++;
+    }
+  PK (&c, 122, 9, { 0, 8, sw - 1 }, { 8, 8, sh - 1 }, { 16, 8, fw }, { 24, 8, fh },
+      { 32, 12, tx }, { 44, 12, ty }, { 61, 3, 0 });
+  for (int i = 0; i < 2; i++)		/* the initial clear, twice (GFXH-1742) */
+    {
+      PK (&c, 124, 4, { 0, 12, 0 }, { 12, 12, 0 });
+      PK0 (&c, 26);
+      PK (&c, 29, 13, { 0, 4, 8 });	/* store: none */
+      if (!i)
+	PK (&c, 25, 2, { 0, 1, 1 }, { 1, 1, 1 });
+      PK0 (&c, 27);
+    }
+  PK0 (&c, 19);				/* Flush VCD Cache */
+  PK (&c, 20, 9, { 0, 32, at + GEN }, { 32, 32, at + GEN + g.n });
+  if (RCL + c.n + fw * fh * 3 + 1 > DRAW_JOB_BYTES)
+    return 0;
+  for (uint32_t y = 0; y < fh; y++)
+    for (uint32_t x = 0; x < fw; x++)
+      PK (&c, 23, 3, { 0, 8, x }, { 8, 8, y });	/* Supertile Coordinates */
+  if (d->debug & DRAW_HANG_END)
+    PK0 (&c, 8);			/* Wait on Semaphore */
+  PK0 (&c, 13);				/* End of Rendering */
+  d->rcl = at + RCL;
+  d->rcl_end = at + RCL + c.n;
+  return 1;
+}
+
+static int
+present_drawn (struct v3d_dev *v3d, int f, const struct drm_riscos_present *a,
+	       const struct v3d_screen *s, const struct drm_riscos_present_rect *r,
+	       uint32_t src_gpu, int bo, int cl_bo, int scr_bo, uint32_t scr,
+	       uint32_t sfmt_tex, int bgr, uint32_t dfmt, uint32_t dbpp)
+{
+  struct v3d_present *p = &v3d->present;
+  int code_bo = v3d_lookup_bo (v3d, p->file, p->draw_code_handle);
+  if (!code_bo)
+    return -V3D_EINVAL;
+  uint32_t sw = a->scaled_width, sh = a->scaled_height;
+  struct clipped c;
+  uint32_t left = 0, done = 0;
+  for (uint32_t i = 0; i < a->rect_count; i++)
+    left += clip (&r[i], sw, sh, s, &c);
+  for (uint32_t i = 0; i < a->rect_count; i++)
+    {
+      if (!clip (&r[i], sw, sh, s, &c))
+	continue;
+      uint32_t tiles = ((c.w + TILE - 1) / TILE) * ((c.h + TILE - 1) / TILE);
+      uint32_t state = (tiles * 256 + 4095) & ~4095u;
+      uint32_t alloc = ((tiles * DRAW_BLOCK + 4095) & ~4095u) + 8192 + 256 * 1024;
+      int ret = bin_buffer (v3d, state + alloc);
+      if (ret)
+	return ret;
+      int bin_bo = v3d_lookup_bo (v3d, p->file, p->bin_handle);
+      uint32_t off;
+      ret = room (v3d, DRAW_JOB_BYTES, &off);
+      if (ret)
+	return ret;
+      uint8_t *m = p->cl_cpu + off;
+      uint32_t at = p->cl_gpu + off;
+      v3d_scale_records (m, m + 64, src_gpu, a->width, a->height, a->uif_height_or_stride,
+			 sfmt_tex, (a->flags & DRM_RISCOS_PRESENT_SRC_UIF_XOR) != 0, bgr,
+			 (a->flags & DRM_RISCOS_PRESENT_LINEAR) != 0);
+      struct draw d = {
+	.w = c.w, .h = c.h,
+	.s0 = v3d_f32_ratio (c.sx, sw), .s1 = v3d_f32_ratio (c.sx + c.w, sw),
+	.t0 = v3d_f32_ratio (c.sy, sh), .t1 = v3d_f32_ratio (c.sy + c.h, sh),
+	.screen = scr + c.dy * s->stride + c.dx * dbpp,
+	.sg64 = G_FORMAT (dfmt) | G_STRIDE (s->stride),
+	.code = p->draw_code_gpu,
+	.tile_state = p->bin_gpu, .tile_alloc = p->bin_gpu + state,
+	.debug = p->draw_debug,
+      };
+      if (!draw_lists (m, at, &d))
+	return -V3D_E2BIG;
+      plat_barrier ();
+      int last = ++done == left;
+      uint16_t bos[5] = { (uint16_t) cl_bo, (uint16_t) code_bo, (uint16_t) bo,
+			  (uint16_t) scr_bo, (uint16_t) bin_bo };
+      ret = v3d_submit_draw (v3d, f, d.bcl, d.bcl_end, p->bin_gpu + state, alloc, p->bin_gpu,
+			     d.rcl, d.rcl_end, bos, 5, a->in_sync, last ? a->out_sync : 0,
+			     p->draw_last, &p->slot_fence[p->slot]);
+      if (ret)
+	return ret;
+      p->draw_last = p->slot_fence[p->slot];
+      p->at += DRAW_JOB_BYTES;
+      p->jobs++;
+      p->rects++;
+      p->scaled_rects++;
+      p->drawn_rects++;
+    }
+  p->presents++;
+  p->scaled++;
+  return 0;
+}
+
 static int
 present (struct v3d_dev *v3d, int f, struct drm_riscos_present *a)
 {
@@ -640,6 +1038,9 @@ present (struct v3d_dev *v3d, int f, struct drm_riscos_present *a)
   int src_bo = bo;
   /* (0.38) scaled: the texture's format (RGBA8 4, RGB565 6, R in its top
      bits as DRM's), B and R swapped for ARGB/XRGB */
+  if (scale && p->draw)		/* (0.40) drawn; the texture swizzles for the screen */
+    return present_drawn (v3d, f, a, &s, r, src_gpu, bo, cl_bo, scr_bo, scr,
+			  sbpp == 4 ? 4u : 6u, (sbpp == 4 && sswap) ^ (s.rb_swap != 0), dfmt, dbpp);
   if (scale)
     return present_scaled (v3d, f, a, &s, r, src_gpu, bo, cl_bo, scr_bo, scr,
 			   sbpp == 4 ? 4u : 6u, sbpp == 4 && sswap);
