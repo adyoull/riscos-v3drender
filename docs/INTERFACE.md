@@ -316,6 +316,15 @@ and their GPU time is in everyone's figures (`DRM_IOCTL_RISCOS_FILE_STATS`),
 not the program's. The desktop's work never waits for a program's: while
 a program has jobs queued or running, it is left to the CPU.
 
+## RISC3D reason 6: statistics, for !GPUTop (0.44)
+
+V3DRender registers with RISC3D flags bit 5 and answers driver reason 6, which RISC3D 0.12's `RISC3D_Statistics` (&5AF87) passes on: r1 → a buffer (zeroed by RISC3D), r2 = its size; V3DRender fills `struct r3d_stats` (RISC3D's `r3d_stats.h`, kept in `riscos/r3d_stats.h`) as far as it fits and returns the size the whole block needs in r2 (288 bytes plus 56 a client).
+- `flags` &FF: memory, clocks, temperature, clients, presents, desktop 2D, resets and the ARM's clock. Temperature and the ARM's clock are left out if the firmware doesn't answer.
+- Engines 0-4: "bin", "render", "TFU", "compute", "cache", each with jobs finished and their time on the GPU (as FILE_STATS's `all[]`).
+- `now_ns` is the generic timer's; `mem_used` the buffer pages in use; `mem_limit` the area's most (Info r4); the clocks in MHz (the ARM's as measured); `temp_mc` in thousandths of a degree.
+- Clients: each open file but the desktop 2D's and PRESENT's own: Wimp task handle, task name, jobs and GPU time over all queues, and its buffers' memory (not imported ones).
+- Counters are read with interrupts off; nothing waits for the GPU or claims memory. Every count only goes up: a monitor takes two samples and divides by `now_ns`'s difference.
+
 ## RISC3D reason 4: hardware (0.20)
 
 V3DRender registers with RISC3D with flags 9: bit 0 marks a DRM device,

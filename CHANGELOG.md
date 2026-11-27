@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.44: statistics for RISC3D's !GPUTop (27 November 2026)
+
+- **RISC3D reason 6** (RISC3D 0.12, flags bit 5): `struct r3d_stats` for !GPUTop through `RISC3D_Statistics`: the five engines' jobs and GPU time, the buffer memory in use and its limit, the GPU's clock and most, the ARM's measured clock and the temperature, resets, timeouts, presents, desktop 2D operations on the GPU, and each program with the GPU open (task handle and name, jobs, GPU time, buffer memory). Returns the size the whole block needs; fills as many programs as fit. See INTERFACE.md. `riscos/r3d_stats.h` is RISC3D's header (MIT), unchanged.
+- **Tests:** emulator: the size asked with no room (288 + 56), the whole block (version 1, flags &FF, the engines' names, clocks, temperature, memory, one client), and a block with no room for the client (nclients 0). On the owner's Pi 4 (from `$.Test.V44`, RISC3D 0.12, YSFlight running): `RISC3D_Statistics` gave 344 bytes, flags &FF, 5 engines, YSFlight as a client with its jobs and 55 MB of buffers, the GPU at 500 of 500 MHz, the ARM at 1800, 42.8 °C.
+- **Kit 46:** Check, Scale and BOFrag load 0.44.
+
 ## 0.43: the buffer area grows when address space is short (27 November 2026)
 
 0 A.D. at full screen (1920x1200) on 0.39, after a restart: every buffer past the first 128 MB was refused ("no room in the area", 22,484 times), `*V3DRender` said "up to 1048576; address space taken now 131072 in 1 piece", and the game ran at 1.4–1.7 frames a second. The night before, 0.38's 256 MB area (made at load) had run it.

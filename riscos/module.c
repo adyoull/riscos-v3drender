@@ -38,10 +38,11 @@
 #include "cmodule.h"
 #include "v3d.h"
 #include "v3d_regs.h"
+#include "r3d_stats.h"		/* (0.44) RISC3D's, MIT */
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 43		/* 0.43 */
+#define VERSION 44		/* 0.44 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -507,7 +508,7 @@ register_risc3d (void)
   risc3d_register = n.r[0];
   /* flags: bit 0 a DRM device; (0.20) bit 3 answers reason 4, hardware */
   regs r = {{ 0, (unsigned) driver_entry, 0, (unsigned) "V3DRender (the Pi 4's GPU)",
-	      1 | 8 | 16, SWI_BASE + 3, (unsigned) "v3d" }};
+	      1 | 8 | 16 | 32, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6 */
   log_once (1u << 0, "registering with RISC3D");
   registered = !swix_regs (risc3d_register, &r);
   log_once (1u << 1, registered ? "registered with RISC3D" : "RISC3D refused the registration");
@@ -646,6 +647,116 @@ desktop_2d (int mode)
   return e;
 }
 
+/* (0.44) RISC3D reason 6: struct r3d_stats (r3d_stats.h, RISC3D's) for
+   monitors such as !GPUTop: as much as fits in size bytes; returns the
+   size the whole block needs. Called from a SWI, perhaps twice a second:
+   counters are read with interrupts off, nothing waits for the GPU and
+   nothing is claimed. The ARM's clock and temperature are asked of the
+   firmware (a mailbox call each). */
+static void
+engine_name (char *n, int q)
+{
+  const char *s;
+  switch (q)
+    {
+    case V3D_BIN: s = "bin"; break;
+    case V3D_RENDER: s = "render"; break;
+    case V3D_TFU: s = "TFU"; break;
+    case V3D_CSD: s = "compute"; break;
+    default: s = "cache"; break;
+    }
+  for (int i = 0; i < 11 && s[i]; i++)
+    n[i] = s[i];
+}
+
+static void
+task_name28 (uint32_t task, char *n)
+{
+  if (!task)
+    return;
+  regs r = {{ task }};
+  if (swix_regs (0x42680, &r) || !r.r[0])	/* TaskManager_TaskNameFromHandle */
+    return;
+  const char *s = (const char *) r.r[0];
+  for (int i = 0; i < 27 && s[i] >= ' '; i++)
+    n[i] = s[i];
+}
+
+static uint32_t
+statistics (uint8_t *buf, uint32_t size)
+{
+  struct r3d_stats st;
+  memset (&st, 0, sizeof st);
+  uint32_t head = (uint32_t) sizeof st, need = head;
+  st.version = R3D_STATS_VERSION;
+  st.flags = R3D_STATS_MEMORY | R3D_STATS_CLOCK | R3D_STATS_CLIENTS | R3D_STATS_PRESENTS
+    | R3D_STATS_DESKTOP2D | R3D_STATS_RESETS;
+  st.now_ns = plat_time_ns ();
+  uint32_t hz = 0, max = 0;
+  pi4_clock (&hz, &max);
+  st.clock_mhz = hz / 1000000, st.clock_max_mhz = max / 1000000;
+  uint32_t meas = 0, tc = 0, tmax = 0, thr = 0;
+  if (!pi4_arm_health (&meas, &tc, &tmax, &thr))
+    {
+      st.flags |= R3D_STATS_TEMPERATURE | R3D_STATS_ARM_CLOCK;
+      st.temp_mc = (int32_t) tc;
+      st.arm_mhz = meas / 1000000;
+    }
+  st.desktop2d_ops = twod.claimed + twod.fills_claimed;
+  uint32_t nclients = 0;
+  if (dev)
+    {
+      unsigned s = plat_irq_off ();
+      st.mem_used = (uint64_t) dev->pages_used * V3D_PAGE;
+      st.mem_limit = inited ? (uint64_t) dev->area_pages * V3D_PAGE : (uint64_t) pi4_area_mb << 20;
+      st.resets = dev->stats.resets, st.timeouts = dev->stats.timeouts;
+      st.presents = dev->present.presents;
+      st.nengines = V3D_CACHE_CLEAN + 1;
+      for (int q = 0; q <= V3D_CACHE_CLEAN; q++)
+	{
+	  st.engine[q].jobs = dev->stats.jobs[q];
+	  st.engine[q].busy_ns = dev->stats.busy_ns[q];
+	}
+      plat_irq_restore (s);
+      for (int q = 0; q <= V3D_CACHE_CLEAN; q++)
+	engine_name (st.engine[q].name, q);
+      for (int f = 0; f < V3D_MAX_FILES; f++)
+	nclients += dev->files[f].used && !v3d_internal_file (dev, f);
+    }
+  need += nclients * (uint32_t) sizeof (struct r3d_client);
+  uint32_t fit = size < head ? 0 : (size - head) / (uint32_t) sizeof (struct r3d_client);
+  if (fit > nclients)
+    fit = nclients;
+  st.nclients = fit;
+  st.size = head + fit * (uint32_t) sizeof (struct r3d_client);
+  memcpy (buf, &st, size < head ? size : head);
+  if (size < head)
+    return need;
+  struct r3d_client *cl = (struct r3d_client *) (void *) (buf + head);
+  uint32_t k = 0;
+  for (int f = 0; f < V3D_MAX_FILES && k < fit; f++)
+    {
+      struct v3d_file *file = &dev->files[f];
+      if (!file->used || v3d_internal_file (dev, f))
+	continue;
+      struct r3d_client c;
+      memset (&c, 0, sizeof c);
+      c.task = file->owner;
+      task_name28 (file->owner, c.name);
+      unsigned s = plat_irq_off ();
+      for (int q = 0; q < V3D_NQ; q++)
+	c.jobs += file->done[q], c.busy_ns += file->busy_ns[q];
+      plat_irq_restore (s);
+      uint64_t pages = 0;
+      for (uint32_t h = 1; h < file->nhandles; h++)
+	if (file->handles[h] && !dev->bos[file->handles[h]].imported)
+	  pages += dev->bos[file->handles[h]].npages;
+      c.mem_bytes = pages * V3D_PAGE;
+      memcpy (&cl[k++], &c, sizeof c);
+    }
+  return need;
+}
+
 oserror *
 driver_call (regs *r)
 {
@@ -684,6 +795,9 @@ driver_call (regs *r)
 	r->r[2] = need;
 	return 0;
       }
+    case 6:				/* (0.44) statistics (RISC3D 0.12, flags bit 5) */
+      r->r[2] = statistics ((uint8_t *) r->r[1], r->r[2]);
+      return 0;
     case 5:				/* (0.28) desktop 2D (RISC3D 0.10, flags bit 4) */
       {
 	int want = (int) r->r[1];

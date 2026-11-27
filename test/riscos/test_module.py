@@ -578,14 +578,14 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 43 and out[8] != 0, "version 0.43, statistics in r8")
+    check(out[0] == 44 and out[8] != 0, "version 0.44, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
     # RISC3D: registered as a DRM device; its calls open, describe, close
     d = m.risc3d
-    check(d is not None and d["flags"] == 25 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
+    check(d is not None and d["flags"] == 57 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
           and "RISC3D_Register" in m.swi_lookups,
           "registered with RISC3D as a DRM device (%s)" % d)
     if d:
@@ -653,6 +653,31 @@ def main():
         o, v, _ = m.call(d["entry"], {0: 5, 1: 7, 12: d["r12"]})
         o2, v2, _ = m.call(d["entry"], {0: 5, 1: 0xFFFFFFFF, 12: d["r12"]})
         check(v and not v2 and o2[0] == 0, "(0.28) reason 5 with an unknown state: an error, nothing changed")
+        # (0.44) reason 6: statistics for !GPUTop (r3d_stats.h)
+        o, v, _ = m.call(d["entry"], {0: 6, 1: B, 2: 0, 12: d["r12"]})
+        need = o[2]
+        check(not v and need == 288 + 56, "(0.44) reason 6 with no room gives the size: the block and one client (%d)" % need)
+        m.uc.mem_write(B, b"\0" * need)
+        o, v, _ = m.call(d["entry"], {0: 6, 1: B, 2: need, 12: d["r12"]})
+        blk = bytes(m.uc.mem_read(B, need))
+        (ver, size, flags, neng, now, used, limit, clk, clkmax, temp, arm, resets, timeouts,
+         presents, d2) = struct.unpack_from("<4IQQQ2Ii3I2I", blk, 0)
+        engines = [struct.unpack_from("<12sIQ", blk, 88 + 24 * i) for i in range(8)]
+        ncl = struct.unpack_from("<I", blk, 280)[0]
+        cl = struct.unpack_from("<I28sIIQQ", blk, 288)
+        check(not v and o[2] == need and ver == 1 and size == need and flags == 0xFF and neng == 5,
+              "(0.44) reason 6: version 1, all of it, flags &FF, 5 engines (%d %d %x %d)" % (ver, size, flags, neng))
+        check([e[0].rstrip(b"\0") for e in engines[:5]] == [b"bin", b"render", b"TFU", b"compute", b"cache"]
+              and engines[5][0] == b"\0" * 12, "(0.44) the engines' names: %s" % [e[0] for e in engines[:6]])
+        check(now > 0 and limit == 1 << 30 and used > 0 and clk == 500 and clkmax == 500 and temp == 47530
+              and arm == 1799 and resets == 0 and timeouts == 0,
+              "(0.44) memory, clocks, temperature, resets: %s" % ((now, used, limit, clk, clkmax, temp, arm, resets, timeouts),))
+        check(ncl == 1 and cl[0] == m.task_handle if hasattr(m, "task_handle") else ncl == 1,
+              "(0.44) one client: the file RISC3D opened (%s)" % (cl,))
+        o, v, _ = m.call(d["entry"], {0: 6, 1: B, 2: 288, 12: d["r12"]})
+        check(not v and o[2] == need and struct.unpack_from("<I", bytes(m.uc.mem_read(B, 288)), 280)[0] == 0
+              and struct.unpack_from("<I", bytes(m.uc.mem_read(B, 8)), 4)[0] == 288,
+              "(0.44) reason 6 without room for the client: the block, nclients 0, size 288")
         o, v, _ = m.call(d["entry"], {0: 2, 1: rf, 12: d["r12"]})
         check(v, "RISC3D sync refused (no command stream)")
         o, v, _ = m.call(d["entry"], {0: 1, 1: rf, 12: d["r12"]})
@@ -2033,7 +2058,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.43: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.44: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

@@ -1,3 +1,9 @@
+V3DRender 0.44: kit 46, statistics for !GPUTop
+==============================================
+Same tests as kit 45; Check, Scale and BOFrag load 0.44. V3DRender now
+answers RISC3D's statistics call (RISC3D 0.12 and later), which
+!GPUTop shows. Please send Results and *V3DRender's output.
+
 V3DRender 0.43: kit 45, the buffer area when address space is short
 ====================================================================
 Same tests as kit 44; Check, Scale and BOFrag load 0.43. *V3DRender's
