@@ -1,9 +1,9 @@
 | BOFrag: buffers in Mesa's sizes (0.39), as David Sharp's BOFrag. Loads
-| V3DRender 0.40 from this folder (replacing an older one), then V3DJob
+| V3DRender 0.41 from this folder (replacing an older one), then V3DJob
 | makes 384 MB of 1 MB + 4 KB buffers and 128 MB of mixed sizes, and
 | frees them. Needs about 400 MB of free memory, and no other program
 | using the GPU. Adds to Results.
-RMEnsure V3DRender 0.40 RMLoad <Obey$Dir>.V3DRender
-RMEnsure V3DRender 0.40 Error V3DRender 0.40 didn't load
+RMEnsure V3DRender 0.41 RMLoad <Obey$Dir>.V3DRender
+RMEnsure V3DRender 0.41 Error V3DRender 0.41 didn't load
 WimpSlot -min 24000K -max 24000K
 Run <Obey$Dir>.V3DJob frag -o <Obey$Dir>.Results

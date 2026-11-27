@@ -41,7 +41,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 40		/* 0.40 */
+#define VERSION 41		/* 0.41 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -97,6 +97,27 @@ log_once (uint32_t bit, const char *text)
   log_text (text);
 }
 static uint32_t div32 (uint32_t a, uint32_t b);
+/* (0.41, finding YSFlight's lock-up on 0.40) *V3DRender trace on|off:
+   page claims and a line every 2048 ioctls go to the log (V3DRender$Log
+   or the Log option), each written and closed at once so the last line
+   survives a lock-up. Never from interrupts or page-moving services
+   (claims don't happen there). */
+static int trace_on;
+static uint32_t trace_ioctls;
+void
+pi4_trace (const char *what, uint32_t a, uint32_t b)
+{
+  if (!trace_on || !log_path[0])
+    return;
+  char buf[120], *e = buf + sizeof buf - 1, *p = buf;
+  p = put_str (p, e, what);
+  p = put_str (p, e, " ");
+  p = put_dec (p, e, a);
+  p = put_str (p, e, " ");
+  p = put_dec (p, e, b);
+  *p = 0;
+  log_text (buf);
+}
 
 /* (0.26) the driver's memory work that couldn't be done inside a
    GraphicsV call (v3d->page_work_due), done from a transient callback,
@@ -687,6 +708,8 @@ mod_swi (unsigned number, regs *r)
 	  v3d_irq (pi4_poll);
 	  plat_irq_restore (p);
 	}
+      if (trace_on && !(++trace_ioctls & 2047))	/* (0.41) a heartbeat */
+	pi4_trace ("ioctls, jobs", trace_ioctls, dev->stats.jobs[V3D_RENDER]);
       r->r[0] = (unsigned) v3d_ioctl (dev, f, r->r[1], (void *) r->r[2]);
       return 0;
     case 4:
@@ -1430,6 +1453,45 @@ mod_command (int index, const char *tail, int argc)
 	  v3d_pool_trim (dev, dev->pool_max);
 	  return 0;
 	}
+      /* (0.41) *V3DRender trace on|off; claim batch <n> | small on|off */
+      if ((tail[0] | 32) == 't')
+	{
+	  while (*tail > ' ')
+	    tail++;
+	  while (*tail == ' ')
+	    tail++;
+	  trace_on = (tail[1] | 32) == 'n';
+	  log_text (trace_on ? "trace on" : "trace off");
+	  return 0;
+	}
+      if ((tail[0] | 32) == 'c' && (tail[1] | 32) == 'l')
+	{
+	  while (*tail > ' ')
+	    tail++;
+	  while (*tail == ' ')
+	    tail++;
+	  if ((tail[0] | 32) == 'b')
+	    {
+	      while (*tail > ' ')
+		tail++;
+	      while (*tail == ' ')
+		tail++;
+	      uint32_t n = parse_dec (tail);
+	      pi4_claim_batch = n < 1 ? 1 : n > 1024 ? 1024 : n;
+	    }
+	  else if ((tail[0] | 32) == 's')
+	    {
+	      while (*tail > ' ')
+		tail++;
+	      while (*tail == ' ')
+		tail++;
+	      pi4_claim_small = (tail[1] | 32) == 'n';
+	    }
+	  else
+	    return ERR (err_syntax);
+	  pi4_trace ("claim batch, small", pi4_claim_batch, (uint32_t) pi4_claim_small);
+	  return 0;
+	}
       /* (0.40) *V3DRender scale draw|compute: how PRESENT scales */
       if ((tail[0] | 32) == 's')
 	{
@@ -1922,7 +1984,10 @@ memory_done:;
       write_dec (pi4_small_quick);
       write0 (" (");
       write_dec (pi4_small_low);
-      write0 (" given back: below 1 GB)");
+      write0 (" given back: below 1 GB); claims of up to ");
+      write_dec (pi4_claim_batch);		/* (0.41) */
+      write0 (pi4_claim_small ? " pages a call, small on" : " pages a call, small off");
+      write0 (trace_on ? ", traced" : "");
       newline ();
     }
   /* (0.31) DRM_IOCTL_RISCOS_PRESENT */

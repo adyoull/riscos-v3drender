@@ -32,6 +32,9 @@ uint32_t pi4_area_made (uint32_t *kb);
 extern uint32_t pi4_piece_mb;
 extern uint64_t pi4_find_ns, pi4_claim_ns, pi4_map_ns;
 extern uint32_t pi4_small_quick, pi4_small_low;	/* (0.40) */
+extern uint32_t pi4_claim_batch;		/* (0.41) */
+extern int pi4_claim_small;
+void pi4_trace (const char *what, uint32_t a, uint32_t b);	/* (0.41) module.c */
 uint64_t pi4_pt_pa (void);
 oserror *pi4_arm_clock (uint32_t *hz, uint32_t *max_hz);
 void pi4_cache_init (void);		/* (0.15) the kernel's whole-cache ARMops */

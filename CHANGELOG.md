@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.41: buffers claimed as 0.39 again; switches and a trace (27 November 2026)
+
+0.40 was installed on the owner's Pi and YSFlight was run on it: after about 3 minutes the whole machine locked up (a power-cycle; no record). 0.39 went back into `!RISC3D.GPU`. **0.40 shouldn't be shipped.**
+- **The lock-up wasn't found again.** A test build with 0.40's claims and a disc trace of every claim ran YSFlight's demo five times, with full screenshots during one (as when it locked up), and four more runs with the changes switched on and off, about 25 minutes in all: no lock-up, no GPU timeouts, and every claim finished. Its cause is still unknown: V3DRender's new claims, TestAgent's screenshot that had stalled just before the Pi went off the network, or something else.
+- **0.40's claims didn't help YSFlight:** with today's Mesa (which presents through V3DRender and makes bigger buffers), YSFlight's own CREATE_BO figures varied from run to run far more than between settings: 64 pages a call gave 17.5, 24.9, 31.5 and 37.6 ms a MB; 1024 gave 22.0, 24.4 and 34.2; 0.39 gave 18.6; 0.40 (1024 and small on) 24.6. A first single comparison had looked like 0.40 being 30% slower; alternating runs on one module showed that was noise. After a restart the kernel's pages were below 1 GB, so the small-buffer path tried 64 times, gave the pages back each time, and stopped. Only BOFrag's fresh 1 MB buffers gained.
+- **So 0.41 claims as 0.39 did** (64 pages a call, small buffers on named pages above 1 GB): nothing was gained in a game, and 0.39's way has the longer record while the lock-up is unexplained. Switches for both: `*V3DRender claim batch <n>` (1-1024; above 64 a static list is used) and `*V3DRender claim small on|off`. `*V3DRender` shows them after "small, the kernel's pages".
+- **`*V3DRender trace on|off`:** each page claim's start and end, and a line every 2048 calls with the calls and render jobs so far, go to the log (`V3DRender$Log` or the `Log` option), each line written and the file closed at once, so after a lock-up the last line shows where it stopped. A traced claim costs two disc writes, so it slows buffers a lot (YSFlight: 78 ms a MB).
+- Kept from 0.40: the import promises, the drawn scaled present (`*V3DRender scale draw`; compute is the default), `*V3DRender`'s split of a buffer's time.
+- **Tests:** emulator `test_041_claims` (64 a call and named pages by default even with the kernel's pages above 1 GB; claim batch 1024 and 0; claim small on; a bad claim command refused; trace on: the claim's start and end in the log, "traced" in `*V3DRender`; trace off: no more).
+- **Kit 43:** Check, Scale and BOFrag load 0.41. On the owner's Pi 4 (via TestAgent, from `$.Test.V41K`): Check all passed; five YSFlight demos with no timeouts or MMU errors.
+
 ## 0.40: cache promises, a drawn scale, cheaper buffers (27 November 2026)
 
 From the hot paths in YSFlight and ClassiCube (0.39 on the owner's Pi 4), in the order agreed: cache maintenance, the scaled present, CREATE_BO.

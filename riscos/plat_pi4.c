@@ -449,21 +449,35 @@ pmp_unmap_release (struct pmp *a, uint32_t first, uint32_t n)
 }
 
 /* Claim pages first..first+n-1 (any physical pages, or from phys_page
-   on if it isn't -1) and map them at the same place. (0.40) In batches
-   of up to CLAIM_BATCH, not 64: the kernel claims each named page through
+   on if it isn't -1) and map them at the same place, in batches of
+   pi4_claim_batch. The kernel claims each named page through
    OS_ChangeDynamicArea's page reclaiming, about 60 us a page on the Pi
-   plus a cost a call; a 1 MB buffer took 25 ms in 64-page calls, 16 ms
-   in one. The list is static: claims don't nest (a callback runs only
-   once the SWI that claims has returned). */
+   plus a cost a call (0.40). Above 64 a static list is used: claims
+   don't nest (a callback runs only once the SWI that claims has
+   returned). */
 #define CLAIM_BATCH 1024
 static uint32_t claim_list[CLAIM_BATCH * 3];
+/* (0.41) *V3DRender claim batch <n>: pages a call (up to 1024; 64 or
+   fewer uses a list on the stack); claim small on|off: small buffers on
+   the kernel's pages. Both default to 0.39's way (64, off): in YSFlight
+   (27 Nov, owner's Pi 4) the batch made no difference that showed
+   (runs of either gave 17-38 ms a MB), the kernel's pages were below
+   1 GB after a restart (so small on only wasted tries), and a lock-up
+   on 0.40 hasn't been explained; only BOFrag's fresh 1 MB buffers
+   gained. */
+uint32_t pi4_claim_batch = BATCH;
+int pi4_claim_small = 0;
 oserror *
 pmp_claim_map (struct pmp *a, uint32_t first, uint32_t n, uint32_t phys_page, uint32_t ap)
 {
-  uint32_t *list = claim_list;
+  uint32_t stack_list[BATCH * 3];
+  uint32_t batch = pi4_claim_batch ? pi4_claim_batch : 1;
+  if (batch > CLAIM_BATCH)
+    batch = CLAIM_BATCH;
+  uint32_t *list = batch <= BATCH ? stack_list : claim_list;
   for (uint32_t done = 0; done < n;)
     {
-      uint32_t k = n - done > CLAIM_BATCH ? CLAIM_BATCH : n - done;
+      uint32_t k = n - done > batch ? batch : n - done;
       for (uint32_t i = 0; i < k; i++)
 	{
 	  list[i * 3] = first + done + i;
@@ -638,12 +652,14 @@ plat_pages_claim (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached)
   (void) v3d;
   struct pmp *bo = seg_of (&first);	/* (a BO never crosses segments) */
   uint32_t ap = PAGE_AP_USER_RW | (cached ? PAGE_CACHED_REQ : 0);
-  if (n < HIGH_MIN_RUN && !pi4_low_mem
+  pi4_trace ("claim", n, first);	/* (0.41) */
+  if (n < HIGH_MIN_RUN && !pi4_low_mem && pi4_claim_small
       && (pi4_small_quick || pi4_small_low < 64))	/* (a Pi with nothing above 1 GB) */
     {
       uint64_t t = plat_time_ns ();
       int ok = small_quick (bo, first, n, ap);
       pi4_claim_ns += plat_time_ns () - t;
+      pi4_trace (ok ? "claim small: the kernel's" : "claim small: given back", n, 0);
       if (ok)
 	return 0;
     }
@@ -687,6 +703,7 @@ plat_pages_claim (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached)
 	  return -1;
 	}
     }
+  pi4_trace ("claimed", n, done);
   return 0;
 }
 

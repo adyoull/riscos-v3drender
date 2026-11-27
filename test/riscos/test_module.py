@@ -481,6 +481,8 @@ class Pi4(Machine):
         for i in range(r[3]):
             e = r[2] + 12 * i
             idx, page, flags = self.word(e), self.word(e + 4), self.word(e + 8)
+            if reason == 21 and i == 0:              # (0.41) each call's length
+                self.claim_calls = getattr(self, "claim_calls", []) + [r[3]]
             if reason == 21:
                 if page == 0xFFFFFFFF:
                     check(idx not in a["mapped"].values(), "a mapped page isn't released")
@@ -565,7 +567,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 40 and out[8] != 0, "version 0.40, statistics in r8")
+    check(out[0] == 41 and out[8] != 0, "version 0.41, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -677,6 +679,7 @@ def main():
     check(all(x >= GB for x in pas) and pas == [pas[0] + 4096 * i for i in range(5)],
           "a small BO's pages are above 1 GB, in a run (0.12)")
     check(not bo_area.get("any_idx"), "none was left to the kernel (0.40: its low pages given back)")
+    mod.command("V3DRender", "claim small on", 3)   # (0.41: off by default)
     m.kernel_high = True                            # (0.40) the kernel's pages above 1 GB
     ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 8192, 0, 0, 0))
     qh, qoff = struct.unpack("<IIII", b)[2], struct.unpack("<IIII", b)[3]
@@ -1855,6 +1858,73 @@ def test_039_grow(data):
     check(not [a for a in m.areas.values() if a["name"].startswith("V3DRender")], "(0.39) all gone at the end")
 
 
+def test_041_claims(data):
+    """(0.41) claims 64 pages a call and small buffers on named pages by
+    default (0.39's way); *V3DRender claim batch|small; trace to the log"""
+    m = Pi4()
+    mod = Module(m, data, 0x20010000)
+    check(initialise(mod, "NoWFI Log $.V3DLog") is None, "(0.41) loads")
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    A = SCRATCH + 0x8000
+
+    def ioctl(req, payload):
+        m.uc.mem_write(A, payload)
+        out, e = mod.swi(3, {0: f, 1: req, 2: A})
+        res = out[0] - (1 << 32) if out[0] & 0x80000000 else out[0]
+        return res, bytes(m.uc.mem_read(A, len(payload)))
+
+    def bo(size):
+        m.claim_calls = []
+        ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", size, 0, 0, 0))
+        return ret, struct.unpack("<IIII", b)[2], list(m.claim_calls)
+
+    m.output = ""
+    mod.command("V3DRender")
+    check("claims of up to 64 pages a call, small off)" not in m.output
+          and "claims of up to 64 pages a call, small off" in m.output,
+          "(0.41) *V3DRender: 64 pages a call, small off by default")
+    def kernel_pages():
+        return sum(len(a.get("any_idx", ())) for a in m.areas.values())
+
+    m.kernel_high = True                    # even with the kernel's pages above 1 GB
+    k0 = kernel_pages()
+    ret, h, calls = bo(8192)
+    check(ret == 0 and calls == [2] and kernel_pages() == k0,
+          "(0.41) a small BO takes named pages by default: %s" % calls)
+    ret, h, calls = bo(300 * 4096)
+    check(ret == 0 and calls and max(calls) == 64, "(0.41) 64 pages a call: %s" % calls)
+    check(mod.command("V3DRender", "claim batch 1024", 4) is None, "(0.41) claim batch 1024")
+    ret, h, calls = bo(300 * 4096)
+    check(ret == 0 and max(calls) > 64, "(0.41) then more a call: %s" % calls)
+    mod.command("V3DRender", "claim batch 0", 4)
+    m.output = ""
+    mod.command("V3DRender")
+    check("claims of up to 1 pages a call" in m.output, "(0.41) claim batch 0 means 1")
+    mod.command("V3DRender", "claim batch 64", 4)
+    check(mod.command("V3DRender", "claim small on", 3) is None, "(0.41) claim small on")
+    k0 = kernel_pages()
+    ret, h, calls = bo(8192)
+    check(ret == 0 and kernel_pages() == k0 + 2,
+          "(0.41) then a small BO takes the kernel's pages above 1 GB")
+    check(mod.command("V3DRender", "claim nonsense", 3) is not None, "(0.41) a bad claim command is refused")
+    m.kernel_high = False
+    check(mod.command("V3DRender", "trace on", 3) is None, "(0.41) trace on")
+    ret, h, calls = bo(40 * 4096)
+    log = m.files.get("$.V3DLog", b"").decode("latin-1")
+    lines = [l.split(": ", 1)[1] for l in log.splitlines()]
+    check("trace on" in lines and "claim 40 " in " ".join(lines) and any(l.startswith("claimed 40 40") for l in lines),
+          "(0.41) a traced claim: its start and end in the log: %s" % lines[-4:])
+    m.output = ""
+    mod.command("V3DRender")
+    check(", traced" in m.output, "(0.41) *V3DRender says it's traced")
+    mod.command("V3DRender", "trace off", 3)
+    n = len(m.files.get("$.V3DLog", b""))
+    bo(40 * 4096)
+    check("claimed" not in m.files.get("$.V3DLog", b"")[n:].decode("latin-1"),
+          "(0.41) trace off: no more claim lines")
+
+
 def test_027_log_and_options(data):
     """(0.27) the start-up log and the diagnostic load options"""
     # every step in the log, appended, as text
@@ -1872,7 +1942,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.40: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.41: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])
@@ -1999,6 +2069,7 @@ try:
     test_038_scale(open(sys.argv[1], "rb").read())
     test_039_grow(open(sys.argv[1], "rb").read())
     test_040_draw(open(sys.argv[1], "rb").read())
+    test_041_claims(open(sys.argv[1], "rb").read())
 except (EmuError, UcError) as e:
     failures += 1
     print("FAIL:", e, "(after:", last_what[0], ")")

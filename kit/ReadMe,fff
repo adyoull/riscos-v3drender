@@ -1,3 +1,11 @@
+V3DRender 0.41: kit 43, buffers claimed as 0.39 again
+=====================================================
+Same tests as kit 42; Check, Scale and BOFrag load 0.41. 0.40's faster
+claims helped only BOFrag, not YSFlight, so 0.41 claims 64 pages at a
+time again, and small buffers take named pages, unless *V3DRender
+claim batch <n> or claim small on says otherwise. *V3DRender trace on writes each claim to V3DRender$Log.
+Please send Results and *V3DRender's output.
+
 V3DRender 0.40: kit 42, cheaper buffers and a drawn scale
 =========================================================
 Check now also runs test 17: an import the CPU promises not to write
