@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.45: the GPU's performance counters, for !GPUTop and `*V3DRender counters` (27 November 2026)
+
+- **RISC3D reason 7** (flags bit 6; RISC3D's `RISC3D_Counters`, &5AF88, to come), as agreed with RISC3D:
+  - r1 = 0, list: r2 = an event number (0-86) → r0 → its name, r1 → its description (static); an error past the last, so a caller can count them.
+  - r1 = 1, select: r2 → r3 event numbers (up to 32; 0 stops). One selection for everyone, the last select wins; it stops when the selecting task ends (Service_WimpCloseDown with r0 = 0).
+  - r1 = 2, read: r2 → 400 bytes: `u32 count; u32 events[32]; u32 task; u64 now_ns; u64 values[32]`, values counted since the select, for every job whoever ran it (V3DRender's own desktop 2D and PRESENT jobs too).
+- **`*V3DRender counters <event> ...`** selects the same way (counting until changed or `*V3DRender counters off`, whatever task is current), and **`*V3DRender counters`** lists each event by name with its total so far. `*V3DRender`'s status says what's being counted and for whom.
+- **How:** V3D 4.2's 87 events, named and described as Linux's `v3d_perfmon.c` (`core/v3d_pctr_names.h`, made by `tools/mkpctr.py`, kept as one string because the module isn't relocated). The 32-bit counters' differences are added to 64-bit totals on every call into V3DRender and every read, so wrapping (8.6 s for the cycle counter) loses nothing. A reset samples first and sets them up again after. With nothing selected nothing is read or programmed.
+- **On the owner's Pi 4** (from `$.Test.V45`, YSFlight running): `*V3DRender counters 32 13 15 17 41 42`; after 25.6 s the cycle counter read 12.81 billion, exactly the GPU's 500 MHz, so the totals carry across the counters' wraps. Fragment shading, QPU idle and the AXI counts moved with YSFlight's work. `RISC3D_Counters` isn't in RISC3D 0.12 yet ("SWI name not known"), so reason 7 itself was tested in the emulator.
+- `build.sh` now shows the emulator test's failures by name, not only its count.
+- **Tests:** host `test_045_pctr` (sources and enables, totals, a wrap, a reset in between, a new selection, stop, nothing sampled when none selected, refusals); emulator (356,014 checks): listing (first, cycle counter, last, past the end), select (refusals, registers), read (the block), the status line, a task's closedown (r0 != 0 doesn't stop it, r0 = 0 does), and the command (no owner, so no task's closedown stops it, including one with task 0; totals by name; refusals; off).
+
 ## 0.44: statistics for RISC3D's !GPUTop (27 November 2026)
 
 - **RISC3D reason 6** (RISC3D 0.12, flags bit 5): `struct r3d_stats` for !GPUTop through `RISC3D_Statistics`: the five engines' jobs and GPU time, the buffer memory in use and its limit, the GPU's clock and most, the ARM's measured clock and the temperature, resets, timeouts, presents, desktop 2D operations on the GPU, and each program with the GPU open (task handle and name, jobs, GPU time, buffer memory). Returns the size the whole block needs; fills as many programs as fit. See INTERFACE.md. `riscos/r3d_stats.h` is RISC3D's header (MIT), unchanged.

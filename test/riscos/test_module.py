@@ -578,14 +578,14 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 44 and out[8] != 0, "version 0.44, statistics in r8")
+    check(out[0] == 45 and out[8] != 0, "version 0.45, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
     # RISC3D: registered as a DRM device; its calls open, describe, close
     d = m.risc3d
-    check(d is not None and d["flags"] == 57 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
+    check(d is not None and d["flags"] == 121 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
           and "RISC3D_Register" in m.swi_lookups,
           "registered with RISC3D as a DRM device (%s)" % d)
     if d:
@@ -678,6 +678,72 @@ def main():
         check(not v and o[2] == need and struct.unpack_from("<I", bytes(m.uc.mem_read(B, 288)), 280)[0] == 0
               and struct.unpack_from("<I", bytes(m.uc.mem_read(B, 8)), 4)[0] == 288,
               "(0.44) reason 6 without room for the client: the block, nclients 0, size 288")
+        # (0.45) reason 7: the performance counters (selected by a Wimp task)
+        m.task = 0x4A5B0001
+        o, v, _ = m.call(d["entry"], {0: 7, 1: 0, 2: 0, 12: d["r12"]})
+        check(not v and m.cstr(o[0]) == "FEP-valid-primitives-no-rendered-pixels"
+              and m.cstr(o[1]).startswith("[FEP] Valid primitives that result in no rendered"),
+              "(0.45) reason 7 lists event 0: %s / %s" % (m.cstr(o[0]), m.cstr(o[1])[:30]))
+        o, v, _ = m.call(d["entry"], {0: 7, 1: 0, 2: 32, 12: d["r12"]})
+        check(not v and m.cstr(o[0]) == "cycle-count", "(0.45) event 32 is the cycle counter")
+        o, v, _ = m.call(d["entry"], {0: 7, 1: 0, 2: 86, 12: d["r12"]})
+        check(not v and m.cstr(o[0]) == "compute-active-cycles", "(0.45) event 86, the last")
+        o, v, _ = m.call(d["entry"], {0: 7, 1: 0, 2: 87, 12: d["r12"]})
+        check(v, "(0.45) event 87: an error, so a caller can count them")
+        EV = SCRATCH + 0xC000
+        m.uc.mem_write(EV, struct.pack("<3I", 32, 15, 17))
+        o, v, _ = m.call(d["entry"], {0: 7, 1: 1, 2: EV, 3: 33, 12: d["r12"]})
+        check(v, "(0.45) 33 events refused")
+        m.uc.mem_write(EV + 12, struct.pack("<I", 87))
+        o, v, _ = m.call(d["entry"], {0: 7, 1: 1, 2: EV, 3: 4, 12: d["r12"]})
+        check(v and m.core.get(0x650, 0) == 0, "(0.45) an unknown event refused, nothing counting")
+        o, v, _ = m.call(d["entry"], {0: 7, 1: 1, 2: EV, 3: 3, 12: d["r12"]})
+        check(not v and m.core.get(0x660) == (32 | 15 << 8 | 17 << 16) and m.core.get(0x650) == 7,
+              "(0.45) select 3: sources and enables set (%x %x)" % (m.core.get(0x660, 0), m.core.get(0x650, 0)))
+        m.core[0x680], m.core[0x684], m.core[0x688] = 5000, 77, 3
+        RB = SCRATCH + 0xD000
+        o, v, _ = m.call(d["entry"], {0: 7, 1: 2, 2: RB, 3: 400, 12: d["r12"]})
+        blk = bytes(m.uc.mem_read(RB, 400))
+        cnt = struct.unpack_from("<I", blk, 0)[0]
+        evs = struct.unpack_from("<3I", blk, 4)
+        now = struct.unpack_from("<Q", blk, 136)[0]
+        vals = struct.unpack_from("<3Q", blk, 144)
+        check(not v and o[3] == 400 and cnt == 3 and evs == (32, 15, 17) and now > 0 and vals == (5000, 77, 3),
+              "(0.45) read: count, events, now, totals (%d %s %s)" % (cnt, evs, vals))
+        m.core[0x680] = 6000
+        o, v, _ = m.call(d["entry"], {0: 7, 1: 2, 2: RB, 3: 400, 12: d["r12"]})
+        check(struct.unpack_from("<Q", bytes(m.uc.mem_read(RB, 152)), 144)[0] == 6000, "(0.45) and again: 6000")
+        m.output = ""
+        mod.command("V3DRender")
+        check("Performance counters:  3 events counted, for " in m.output, "(0.45) *V3DRender shows it:\n" + "\n".join(l for l in m.output.split("\n") if "erformance" in l or "counted" in l))
+        m.output = ""
+        mod.command("V3DRender", "counters", 1)
+        check("GPU performance counters, for " in m.output and "  32 cycle-count: 6000" in m.output
+              and "  15 QPU-total-active-clk-cycles-fragment-shading: 77" in m.output,
+              "(0.45) *V3DRender counters: the totals by name:\n%s" % m.output)
+        owner = struct.unpack_from("<I", blk, 132)[0]
+        m.call(mod.base + mod.service, {0: 1, 1: 0x53, 2: owner, 12: m.pw})   # starting a program: not ended
+        check(m.core.get(0x650) == 7, "(0.45) WimpCloseDown with r0 != 0: still counting")
+        m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: owner, 12: m.pw})
+        check(owner == 0x4A5B0001 and m.core.get(0x650) == 0, "(0.45) the selecting task's closedown stops it")
+        m.task = 0
+        o, v, _ = m.call(d["entry"], {0: 7, 1: 2, 2: RB, 3: 400, 12: d["r12"]})
+        check(struct.unpack_from("<I", bytes(m.uc.mem_read(RB, 4)), 0)[0] == 0, "(0.45) then the read has no events")
+        # the command: selects with no owner, so no task's closedown stops it
+        check(mod.command("V3DRender", "counters 32 86", 3) is None and m.core.get(0x650) == 3
+              and m.core.get(0x660) == 32 | 86 << 8, "(0.45) *V3DRender counters 32 86")
+        m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: owner, 12: m.pw})
+        m.call(mod.base + mod.service, {0: 0, 1: 0x53, 2: 0, 12: m.pw})
+        check(m.core.get(0x650) == 3, "(0.45) a command's counting goes on past any task's closedown")
+        m.output = ""
+        mod.command("V3DRender")
+        check("2 events counted, from *V3DRender counters" in m.output, "(0.45) and says it's the command's")
+        check(mod.command("V3DRender", "counters 87", 3) is not None, "(0.45) *V3DRender counters 87: refused")
+        mod.command("V3DRender", "counters off", 3)
+        m.output = ""
+        mod.command("V3DRender", "counters", 1)
+        check(m.core.get(0x650) == 0 and "No GPU performance counters are selected" in m.output,
+              "(0.45) *V3DRender counters off stops it")
         o, v, _ = m.call(d["entry"], {0: 2, 1: rf, 12: d["r12"]})
         check(v, "RISC3D sync refused (no command stream)")
         o, v, _ = m.call(d["entry"], {0: 1, 1: rf, 12: d["r12"]})
@@ -2058,7 +2124,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.44: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.45: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

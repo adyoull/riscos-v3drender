@@ -130,6 +130,78 @@ void
 v3d_init_hw_state (struct v3d_dev *v3d)
 {
   v3d_init_core (v3d, 0);
+  v3d_pctr_program (v3d);		/* (0.45) after a reset or power cycle */
+}
+
+/* ---- (0.45) performance counters, after Linux's v3d_perfmon.c ----
+   One global selection of up to 32 of V3D 4.2's events, counted for every
+   job whoever runs it (Linux 6.9's global perfmon). The counters are 32
+   bits and count on (the cycle counter wraps in 8.6 s at 500 MHz), so
+   each sample adds the difference from the last raw value to a 64-bit
+   total; v3d_service samples on every call into V3DRender, as does a
+   read. A reset clears them: sampled before it (v3d_gpu_reset_now) and
+   set up again after (v3d_init_hw_state). */
+void
+v3d_pctr_program (struct v3d_dev *v3d)
+{
+  struct v3d_dev *d = v3d;
+  uint32_t n = d->pctr.n;
+  if (!n)
+    {
+      V3D_CORE_WRITE (0, V3D_V4_PCTR_0_EN, 0);
+      return;
+    }
+  for (uint32_t i = 0; i < n; i += 4)
+    {
+      uint32_t ch = 0;
+      for (uint32_t k = 0; k < 4; k++)
+	ch |= (uint32_t) (i + k < n ? d->pctr.ev[i + k] : 0) << (8 * k);
+      V3D_CORE_WRITE (0, V3D_V4_PCTR_0_SRC_X (i / 4), ch);
+    }
+  uint32_t mask = n == 32 ? ~0u : (1u << n) - 1;
+  V3D_CORE_WRITE (0, V3D_V4_PCTR_0_EN, mask);
+  V3D_CORE_WRITE (0, V3D_V4_PCTR_0_CLR, mask);
+  V3D_CORE_WRITE (0, V3D_PCTR_0_OVERFLOW, mask);
+  for (uint32_t i = 0; i < n; i++)
+    d->pctr.last[i] = 0;
+}
+
+void
+v3d_pctr_sample (struct v3d_dev *v3d)
+{
+  if (!v3d->pctr.n)
+    return;
+  unsigned s = plat_irq_off ();
+  for (uint32_t i = 0; i < v3d->pctr.n; i++)
+    {
+      uint32_t raw = V3D_CORE_READ (0, V3D_PCTR_0_PCTRX (i));
+      v3d->pctr.total[i] += (uint32_t) (raw - v3d->pctr.last[i]);
+      v3d->pctr.last[i] = raw;
+    }
+  v3d->pctr.samples++;
+  plat_irq_restore (s);
+}
+
+/* n events (each < V3D_PCTR_EVENTS), 0 to stop; the totals start again */
+int
+v3d_pctr_select (struct v3d_dev *v3d, const uint32_t *ev, uint32_t n, uint32_t owner)
+{
+  if (n > V3D_PCTR_SLOTS)
+    return -V3D_EINVAL;
+  for (uint32_t i = 0; i < n; i++)
+    if (ev[i] >= V3D_PCTR_EVENTS)
+      return -V3D_EINVAL;
+  unsigned s = plat_irq_off ();
+  v3d->pctr.n = 0;
+  v3d_pctr_program (v3d);		/* off while it changes */
+  for (uint32_t i = 0; i < n; i++)
+    v3d->pctr.ev[i] = (uint8_t) ev[i], v3d->pctr.total[i] = 0;
+  v3d->pctr.n = n;
+  v3d->pctr.owner = n ? owner : 0;
+  v3d->pctr.since_ns = v3d_now_ns ();
+  v3d_pctr_program (v3d);
+  plat_irq_restore (s);
+  return 0;
 }
 
 /* Invalidates texture L2 cachelines. While there is a busy bit

@@ -61,7 +61,7 @@ cp out/obj/V3DRender-0.bin "out/V3DRender,ffa"
 gcc -Iinclude -Icore -Icore/compat -o out/obj/regs test/riscos/regs.c
 out/obj/regs > out/obj/regs.json
 if python3 -c "import unicorn" 2>/dev/null; then
-  python3 -B test/riscos/test_module.py "out/V3DRender,ffa" out/obj/regs.json | tail -1
+  python3 -B test/riscos/test_module.py "out/V3DRender,ffa" out/obj/regs.json | grep -E "^FAIL|checks"
 else
   echo "(unicorn isn't installed: the module's emulator test was skipped)"
 fi

@@ -316,6 +316,16 @@ and their GPU time is in everyone's figures (`DRM_IOCTL_RISCOS_FILE_STATS`),
 not the program's. The desktop's work never waits for a program's: while
 a program has jobs queued or running, it is left to the CPU.
 
+## RISC3D reason 7: the GPU's performance counters (0.45)
+
+V3DRender registers with RISC3D flags bit 6 and answers driver reason 7 (RISC3D's `RISC3D_Counters`, &5AF88). V3D 4.2 has 87 events (numbered as Linux's `v3d_perfmon.c`) and 32 counters.
+- **r1 = 0, list:** r2 = an event number → r0 → its name, r1 → its description (static, 0-terminated). An error (&823E0E) past the last (86), so a caller can count them.
+- **r1 = 1, select:** r2 → r3 words, the event numbers (r3 ≤ 32; 0 stops). An error (&823E0F) for more than 32 or an unknown event, and then nothing is counting. One selection for everyone: the last select wins. Counted for every job, whoever runs it, from the select until the next select or until the selecting task ends (Service_WimpCloseDown with r0 = 0). Takes the GPU into use if it isn't yet.
+- **r1 = 2, read:** r2 → a buffer, r3 = its size; V3DRender writes up to 400 bytes and returns 400 in r3:
+  `{ u32 count; u32 events[32]; u32 task; u64 now_ns; u64 values[32]; }` (task: the selecting task, 0 for `*V3DRender counters`; now_ns: the generic timer's; values: since the select).
+- The hardware counters are 32 bits; V3DRender adds their differences into 64-bit totals on every call into it and every read, and samples before a reset, so totals don't wrap. With nothing selected, nothing is read or programmed.
+- `*V3DRender counters <event> ...` selects too (no owning task), `*V3DRender counters` lists the totals by name, `*V3DRender counters off` stops.
+
 ## RISC3D reason 6: statistics, for !GPUTop (0.44)
 
 V3DRender registers with RISC3D flags bit 5 and answers driver reason 6, which RISC3D 0.12's `RISC3D_Statistics` (&5AF87) passes on: r1 → a buffer (zeroed by RISC3D), r2 = its size; V3DRender fills `struct r3d_stats` (RISC3D's `r3d_stats.h`, kept in `riscos/r3d_stats.h`) as far as it fits and returns the size the whole block needs in r2 (288 bytes plus 56 a client).

@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 44		/* 0.44 */
+#define VERSION 45		/* 0.45 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -249,6 +249,8 @@ ERROR_BLOCK (err_mem, 0x823E05, "Not enough memory for V3DRender");
 ERROR_BLOCK (err_syntax, 0x823E0B, "Syntax: *V3DRender [2D on|async|off]");
 ERROR_BLOCK (err_2d, 0x823E0C, "V3DRender couldn't start the desktop's 2D on the GPU");
 ERROR_BLOCK (err_2dmode, 0x823E0D, "RISC3D asked for a desktop 2D state V3DRender doesn't know");
+ERROR_BLOCK (err_pctr_event, 0x823E0E, "There's no GPU performance counter event of that number");
+ERROR_BLOCK (err_pctr_select, 0x823E0F, "Up to 32 GPU performance counter events can be counted, each one V3DRender knows");
 ERROR_BLOCK (err_sync, 0x823E06, "V3DRender takes its work through V3DRender_Ioctl, not RISC3D_Sync");
 
 static unsigned
@@ -508,7 +510,7 @@ register_risc3d (void)
   risc3d_register = n.r[0];
   /* flags: bit 0 a DRM device; (0.20) bit 3 answers reason 4, hardware */
   regs r = {{ 0, (unsigned) driver_entry, 0, (unsigned) "V3DRender (the Pi 4's GPU)",
-	      1 | 8 | 16 | 32, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6 */
+	      1 | 8 | 16 | 32 | 64, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6; (0.45) bit 6: 7 */
   log_once (1u << 0, "registering with RISC3D");
   registered = !swix_regs (risc3d_register, &r);
   log_once (1u << 1, registered ? "registered with RISC3D" : "RISC3D refused the registration");
@@ -757,6 +759,121 @@ statistics (uint8_t *buf, uint32_t size)
   return need;
 }
 
+/* (0.45) RISC3D reason 7: the GPU's performance counters, for a monitor.
+   r1 = 0: list: r2 = event number -> r0 -> its name, r1 -> its
+     description (static, 0-terminated); an error past the last.
+   r1 = 1: select: r2 -> r3 words, event numbers (r3 <= 32; 0 stops);
+     counted for every job from now, until the next select or the
+     selecting task ends. One selection for everyone: the last wins.
+   r1 = 2: read: r2 -> a buffer, r3 = its size (400 bytes): the block
+     { u32 count; u32 events[32]; u32 task; u64 now_ns; u64 values[32] }
+     (task: the selecting one; values: since the select) -> r3 = 400.
+   Nothing is read or programmed while nothing is selected. */
+#include "v3d_pctr_names.h"
+
+static const char *
+pctr_name (uint32_t ev)
+{
+  const char *p = v3d_pctr_names;
+  for (uint32_t k = 0; k < 2 * ev; k++)
+    while (*p++)
+      ;
+  return p;
+}
+
+/* (0.45) *V3DRender counters: each selected event's name and total */
+static void
+show_counters (void)
+{
+  if (!dev || !inited || !dev->pctr.n)
+    {
+      write0 ("No GPU performance counters are selected (*V3DRender counters <event> ..., 0 to 86)");
+      newline ();
+      return;
+    }
+  v3d_pctr_sample (dev);
+  uint64_t ms = (v3d_now_ns () - dev->pctr.since_ns) / 1000000u;
+  write0 ("GPU performance counters, for ");
+  write_dec ((uint32_t) ms);
+  write0 (" ms:");
+  newline ();
+  for (uint32_t i = 0; i < dev->pctr.n; i++)
+    {
+      write0 ("  ");
+      write_dec (dev->pctr.ev[i]);
+      write0 (" ");
+      write0 (pctr_name (dev->pctr.ev[i]));
+      write0 (": ");
+      uint64_t v = dev->pctr.total[i];
+      char d[24];
+      int k = 0;
+      do
+	d[k++] = (char) ('0' + (int) (v % 10u)), v /= 10u;
+      while (v && k < 23);
+      while (k)
+	{
+	  char c[2] = { d[--k], 0 };
+	  write0 (c);
+	}
+      newline ();
+    }
+}
+
+static oserror *
+counters (regs *r)
+{
+  switch (r->r[1])
+    {
+    case 0:
+      if (r->r[2] >= V3D_PCTR_EVENTS)
+	return ERR (err_pctr_event);
+      r->r[0] = (unsigned) pctr_name (r->r[2]);
+      {
+	const char *d = pctr_name (r->r[2]);
+	while (*d++)
+	  ;
+	r->r[1] = (unsigned) d;
+      }
+      return 0;
+    case 1:
+      {
+	if (r->r[3] > V3D_PCTR_SLOTS)
+	  return ERR (err_pctr_select);
+	oserror *e = gpu_up ();		/* (the first use) */
+	if (e)
+	  return e;
+	if (v3d_pctr_select (dev, (const uint32_t *) r->r[2], r->r[3], this_task ()))
+	  return ERR (err_pctr_select);
+	return 0;
+      }
+    case 2:
+      {
+	uint8_t blk[400];
+	memset (blk, 0, sizeof blk);
+	if (dev && inited)
+	  {
+	    v3d_service (dev);		/* (samples) */
+	    v3d_pctr_sample (dev);
+	    uint32_t n = dev->pctr.n, w;
+	    memcpy (blk, &n, 4);
+	    for (uint32_t i = 0; i < n; i++)
+	      w = dev->pctr.ev[i], memcpy (blk + 4 + 4 * i, &w, 4);
+	    memcpy (blk + 132, &dev->pctr.owner, 4);
+	    uint64_t now = v3d_now_ns ();
+	    memcpy (blk + 136, &now, 8);
+	    unsigned s = plat_irq_off ();
+	    memcpy (blk + 144, dev->pctr.total, 8 * n);
+	    plat_irq_restore (s);
+	  }
+	uint32_t size = r->r[3] < sizeof blk ? r->r[3] : (uint32_t) sizeof blk;
+	memcpy ((void *) r->r[2], blk, size);
+	r->r[3] = sizeof blk;
+	return 0;
+      }
+    }
+  return ERR (err_sync);
+}
+
 oserror *
 driver_call (regs *r)
 {
@@ -795,6 +912,8 @@ driver_call (regs *r)
 	r->r[2] = need;
 	return 0;
       }
+    case 7:				/* (0.45) performance counters (flags bit 6) */
+      return counters (r);
     case 6:				/* (0.44) statistics (RISC3D 0.12, flags bit 5) */
       r->r[2] = statistics ((uint8_t *) r->r[1], r->r[2]);
       return 0;
@@ -950,6 +1069,8 @@ mod_service (regs *r)
       if (r->r[0] != 0)
 	break;
       log_once (1u << 2, "first Service_WimpCloseDown");
+      if (dev->pctr.n && dev->pctr.owner && dev->pctr.owner == r->r[2])	/* (0.45) its counters stop */
+	v3d_pctr_select (dev, 0, 0, 0);
       for (int f = 0; f < V3D_MAX_FILES; f++)
 	if (dev->files[f].used && dev->files[f].owner && dev->files[f].owner == r->r[2])
 	  file_close (f);
@@ -1650,6 +1771,41 @@ mod_command (int index, const char *tail, int argc)
 	  v3d_pool_trim (dev, dev->pool_max);
 	  return 0;
 	}
+      /* (0.45) *V3DRender counters [<event> ...|off]: the performance
+	 counters selected (as RISC3D reason 7, the last select wins);
+	 with nothing after it, the totals so far */
+      if ((tail[0] | 32) == 'c' && (tail[1] | 32) == 'o')
+	{
+	  while (*tail > ' ')
+	    tail++;
+	  while (*tail == ' ')
+	    tail++;
+	  if (*tail < ' ')
+	    {
+	      show_counters ();
+	      return 0;
+	    }
+	  uint32_t ev[V3D_PCTR_SLOTS], n = 0;
+	  if ((tail[0] | 32) != 'o')
+	    while (*tail >= '0' && *tail <= '9')
+	      {
+		if (n == V3D_PCTR_SLOTS)
+		  return ERR (err_pctr_select);
+		ev[n++] = parse_dec (tail);
+		while (*tail > ' ')
+		  tail++;
+		while (*tail == ' ')
+		  tail++;
+	      }
+	  oserror *e = n ? gpu_up () : 0;
+	  if (e)
+	    return e;
+	  /* (no owner: a command's selection counts until it's changed or
+	     stopped, not until whichever task was current ends) */
+	  if (inited && v3d_pctr_select (dev, ev, n, 0))
+	    return ERR (err_pctr_select);
+	  return 0;
+	}
       /* (0.41) *V3DRender trace on|off; claim batch <n> | small on|off */
       if ((tail[0] | 32) == 't')
 	{
@@ -2251,6 +2407,23 @@ memory_done:;
       write0 (" imported pages, ");
       write_dec (s->page_moves);
       write0 (" times (the GPU waited)");
+      newline ();
+    }
+  if (dev->pctr.n)			/* (0.45) */
+    {
+      write0 ("Performance counters:  ");
+      write_dec (dev->pctr.n);
+      write0 (dev->pctr.n == 1 ? " event counted, " : " events counted, ");
+      if (dev->pctr.owner)
+	{
+	  write0 ("for ");
+	  write_task (dev->pctr.owner);
+	}
+      else
+	write0 ("from *V3DRender counters");
+      write0 ("; ");
+      write_dec (dev->pctr.samples);
+      write0 (" samples");
       newline ();
     }
   line ("MMU errors:            ", s->mmu_errors);

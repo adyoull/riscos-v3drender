@@ -225,6 +225,7 @@ v3d_gpu_reset_now (struct v3d_dev *v3d)
   for (int q = 0; q < V3D_HW_QUEUES; q++)
     if (v3d->active[q] && v3d->active[q]->guilty)
       v3d_dump_hang (v3d, v3d->active[q]);
+  v3d_pctr_sample (v3d);		/* (0.45) a reset clears the counters */
   unsigned s = plat_irq_off ();
   v3d->reset_needed = 0;
   v3d_reset (v3d);
@@ -293,6 +294,7 @@ v3d_service (struct v3d_dev *v3d)
 {
   if (!v3d->pt)
     return;				/* (0.35) the GPU's memory not taken yet */
+  v3d_pctr_sample (v3d);		/* (0.45) only if counters are selected */
   unsigned s = plat_irq_off ();
   struct v3d_job *done = v3d->retired;
   v3d->retired = 0;

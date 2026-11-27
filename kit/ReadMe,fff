@@ -1,3 +1,10 @@
+V3DRender 0.45: kit 47, the GPU's performance counters
+======================================================
+Same tests as kit 46; Check, Scale and BOFrag load 0.45. New:
+*V3DRender counters 32 13 15 counts those events (32 is the cycle
+counter) until *V3DRender counters off; *V3DRender counters shows the
+totals. Please send Results and *V3DRender's output.
+
 V3DRender 0.44: kit 46, statistics for !GPUTop
 ==============================================
 Same tests as kit 45; Check, Scale and BOFrag load 0.44. V3DRender now

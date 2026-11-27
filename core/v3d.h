@@ -283,8 +283,22 @@ struct v3d_dev
   /* (0.31) DRM_IOCTL_RISCOS_PRESENT (v3d_present.c): its own file for the
      lists, the screen's mapping and the staging buffer UIF frames are
      untiled into; the jobs go on the presenting program's file */
+#define V3D_PCTR_SLOTS 32		/* (0.45) the counters */
+#define V3D_PCTR_EVENTS 87		/* V3D 4.2's events */
 #define V3D_PRESENT_LOG 32
 #define V3D_PRESENT_LOG_RECTS 4
+  /* (0.45) the performance counters, counted for every job (a monitor:
+     RISC3D reason 7): n events selected (0: none), the selecting task,
+     each counter's last raw value and its 64-bit total since the select */
+  struct
+  {
+    uint32_t n, owner;
+    uint8_t ev[V3D_PCTR_SLOTS];
+    uint32_t last[V3D_PCTR_SLOTS];
+    uint64_t total[V3D_PCTR_SLOTS];
+    uint64_t since_ns;
+    uint32_t samples, pad;
+  } pctr;
   struct v3d_present
   {
     int file;				/* -1: none yet */
@@ -516,5 +530,9 @@ void v3d_close (struct v3d_dev *v3d, int file);
 int v3d_ioctl (struct v3d_dev *v3d, int file, uint32_t request, void *arg);
 int v3d_file_valid (struct v3d_dev *v3d, int file);
 
+/* (0.45) performance counters (v3d_hw.c) */
+int v3d_pctr_select (struct v3d_dev *v3d, const uint32_t *ev, uint32_t n, uint32_t owner);
+void v3d_pctr_sample (struct v3d_dev *v3d);
+void v3d_pctr_program (struct v3d_dev *v3d);
 #include "v3d_plat.h"
 #endif

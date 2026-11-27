@@ -101,6 +101,10 @@ v3d_wr (struct v3d_dev *v3d, int bank, uint32_t off, uint32_t val)
 	l2t_clobbers++;
       val &= ~(V3D_L2TCACTL_TMUWCF | V3D_L2TCACTL_L2TFLS);
     }
+  if (bank == V3D_BANK_CORE0 && off == V3D_V4_PCTR_0_CLR)	/* (0.45) */
+    for (int i = 0; i < 32; i++)
+      if (val & (1u << i))
+	regs[bank][V3D_PCTR_0_PCTRX (i) / 4] = 0;
   if (!(bank == V3D_BANK_CORE0 && off == V3D_CTL_INT_CLR)
       && !(bank == V3D_BANK_HUB && off == V3D_HUB_INT_CLR))
     regs[bank][off / 4] = val;
@@ -2264,6 +2268,50 @@ fill_percent (int f, const uint32_t *sizes, int nsizes, uint32_t *made)
   return (uint32_t) ((uint64_t) pages * 100 / free0);
 }
 
+/* (0.45) the performance counters: one global selection, 64-bit totals
+   from the 32-bit counters' differences (wrapping too), kept across a
+   reset, off when nothing is selected */
+static void
+test_045_pctr (void)
+{
+  setup (42);
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  uint32_t *core = regs[V3D_BANK_CORE0];
+  uint32_t ev[33] = { 32, 15, 3, 86, 13 };
+  CHECK (v3d_pctr_select (dev, ev, 33, 1) == -V3D_EINVAL);
+  uint32_t bad[1] = { 87 };
+  CHECK (v3d_pctr_select (dev, bad, 1, 1) == -V3D_EINVAL && dev->pctr.n == 0);
+  CHECK (v3d_pctr_select (dev, ev, 5, 0x1234) == 0 && dev->pctr.n == 5 && dev->pctr.owner == 0x1234);
+  CHECK (core[V3D_V4_PCTR_0_SRC_X (0) / 4] == (32u | 15u << 8 | 3u << 16 | 86u << 24)
+	 && core[V3D_V4_PCTR_0_SRC_X (1) / 4] == 13u && core[V3D_V4_PCTR_0_EN / 4] == 0x1F);
+  core[V3D_PCTR_0_PCTRX (0) / 4] = 1000;
+  core[V3D_PCTR_0_PCTRX (1) / 4] = 5;
+  v3d_pctr_sample (dev);
+  CHECK (dev->pctr.total[0] == 1000 && dev->pctr.total[1] == 5);
+  core[V3D_PCTR_0_PCTRX (0) / 4] = 0xFFFFFF00u;
+  v3d_pctr_sample (dev);
+  core[V3D_PCTR_0_PCTRX (0) / 4] = 0x100;	/* wrapped */
+  v3d_pctr_sample (dev);
+  CHECK (dev->pctr.total[0] == 0xFFFFFF00ull + 0x200);
+  /* a reset: sampled first, the counters cleared and set up again */
+  core[V3D_PCTR_0_PCTRX (1) / 4] = 50;
+  v3d_gpu_reset_now (dev);
+  CHECK (dev->pctr.total[1] == 50 && core[V3D_PCTR_0_PCTRX (1) / 4] == 0
+	 && core[V3D_V4_PCTR_0_EN / 4] == 0x1F);
+  core[V3D_PCTR_0_PCTRX (1) / 4] = 7;
+  v3d_service (dev);			/* samples */
+  CHECK (dev->pctr.total[1] == 57);
+  /* a new selection starts again; 0 stops */
+  CHECK (v3d_pctr_select (dev, ev, 1, 0x99) == 0 && dev->pctr.total[0] == 0
+	 && core[V3D_V4_PCTR_0_EN / 4] == 1);
+  CHECK (v3d_pctr_select (dev, 0, 0, 0) == 0 && core[V3D_V4_PCTR_0_EN / 4] == 0
+	 && dev->pctr.n == 0 && dev->pctr.owner == 0);
+  uint32_t samples = dev->pctr.samples;
+  v3d_service (dev);
+  CHECK (dev->pctr.samples == samples);	/* nothing read when none selected */
+  teardown ();
+}
+
 static void
 test_039_area (void)
 {
@@ -2866,6 +2914,7 @@ main (void)
   test_031_present ();
   test_038_scale ();
   test_039_area ();
+  test_045_pctr ();
   printf ("  present: %u presents, %u rectangles, %u jobs, %u refused\n", pres[0], pres[1], pres[2], pres[3]);
   printf ("%d checks, %d failed\n", checks, failures);
   return failures != 0;
