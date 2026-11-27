@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.43: the buffer area grows when address space is short (27 November 2026)
+
+0 A.D. at full screen (1920x1200) on 0.39, after a restart: every buffer past the first 128 MB was refused ("no room in the area", 22,484 times), `*V3DRender` said "up to 1048576; address space taken now 131072 in 1 piece", and the game ran at 1.4–1.7 frames a second. The night before, 0.38's 256 MB area (made at load) had run it.
+- **Why:** 0.39 makes the area's pieces of 128 MB as buffers need them. When RISC OS wouldn't make another 128 MB area (most likely no 128 MB of address space left with 0 A.D. loaded), the buffer was simply refused, and nothing said why.
+- **Now:**
+  - a piece that can't be made at 128 MB is tried at half, down to 16 MB;
+  - the second piece is made at first use (256 MB of address space, as 0.38 took at load), when there's more likely to be room, and the first two pieces are kept when no program has the GPU open (later ones still go back);
+  - when no piece can be made, it's logged once ("Buffer area: RISC OS wouldn't make another piece, even of 16 MB; its error …"), counted ("; N times RISC OS wouldn't make another piece" on `*V3DRender`'s Buffer memory line), and not tried again for a second, since each try costs RISC OS calls on every buffer refused.
+- `v3d_stats`: `pad3` is now `segs_failed`.
+- **On the owner's Pi 4** (0.43 from `$.Test.V43`, 0 A.D.'s `Run8Full`, no browser running): full screen 1920x1200 at 30.7–32.4 fps (0.39: 1.4–1.7), 108 MB of GPU buffers in 2 pieces, no refusals, timeouts, resets or MMU errors. An earlier try locked the machine up; the owner saw it was WebKit (Strada's), not the game.
+- **Tests:** emulator `test_043_area_room` (a third piece made at 16 MB when only 16 MB of room is left; with none, a refused buffer, two sizes tried, logged once, counted, not tried again within a second, tried after it, and made once there is room); 0.30's, 0.35's and 0.39's tests now expect two pieces at first use; host 5459, emulator 354803.
+
 ## 0.42: presents listed; the ARM's temperature and throttling (27 November 2026)
 
 - **`*V3DRender presents`** (riscos-mesa asked, for overlapped frames): the last 32 presents asked for, oldest first: the program's file, the source's handle, size and flags, the result (0 or a negative errno), how many rectangles and the first four as asked (size, destination, source). Kept in memory as each PRESENT arrives, so it costs nothing a frame and doesn't change timing.

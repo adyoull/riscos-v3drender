@@ -123,13 +123,15 @@ seg_ensure (struct v3d_dev *v3d, uint32_t s)
 
 /* (0.39) segments other than the first, with no page in use or kept,
    back to RISC OS (when no program has the GPU open; the pool is empty
-   by then) */
+   by then). (0.43) Not the second either: made at first use while the
+   address space has room, and kept, as 0.38's 256 MB was */
+#define V3D_SEGS_KEPT 2
 void
 v3d_area_shrink (struct v3d_dev *v3d)
 {
   if (!v3d->seg_shift || v3d->no_page_ops || !v3d->page_map)
     return;
-  for (uint32_t s = v3d->nsegs; s-- > 1;)
+  for (uint32_t s = v3d->nsegs; s-- > V3D_SEGS_KEPT;)
     {
       if (!v3d->seg_base[s])
 	continue;

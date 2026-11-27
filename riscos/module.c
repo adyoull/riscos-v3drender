@@ -41,7 +41,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 42		/* 0.42 */
+#define VERSION 43		/* 0.43 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -1821,6 +1821,12 @@ mod_command (int index, const char *tail, int argc)
 	write0(" added as buffers needed them, ");
 	write_dec (dev->stats.segs_shrunk);
 	write0(" given back)");
+      }
+    if (dev->stats.segs_failed)		/* (0.43) */
+      {
+	write0 ("; ");
+	write_dec (dev->stats.segs_failed);
+	write0 (" times RISC OS wouldn't make another piece");
       }
     newline ();
   }

@@ -471,6 +471,9 @@ class Pi4(Machine):
                 return self._fail(number, 0x1E5, "Not enough address space")  # 1 GB won't fit here
             if getattr(self, "pmp_fail", False):
                 return self._fail(number, 0x1E5, "Not enough address space")  # (0.24) none at all
+            if size > getattr(self, "da_room", 1 << 40):     # (0.43) the room left
+                self.da_refused = getattr(self, "da_refused", 0) + 1
+                return self._fail(number, 0x1E5, "Not enough address space")
             clamp = getattr(self, "da_clamps", [0xFFFFFFFF, 0x8000000, 0xFFFFF000])[1]
             got = min(r[5], clamp)                # (0.30) the clamp, as RISC OS
             self.areas[n] = dict(base=self.area_next, pages=r[9], claimed={}, mapped={},
@@ -575,7 +578,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 42 and out[8] != 0, "version 0.42, statistics in r8")
+    check(out[0] == 43 and out[8] != 0, "version 0.43, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -1679,7 +1682,7 @@ def test_035_first_use(data):
     f = out[0]
     mod.swi(2, {0: f})
     out, e = mod.swi(1, {0: 0})
-    check(e is None and len(m.areas) == 2, "(0.35) taken once")
+    check(e is None and len(m.areas) == 3, "(0.35) taken once (0.43: two pieces and the page table)")
     mod.swi(2, {0: out[0]})
     check(mod.finalise() is None and not m.areas and m.vector is None, "(0.35) finalised")
 
@@ -1799,7 +1802,7 @@ def test_030_clamp(data):
           "(0.30) the clamp lifted, then put back (%s)" % m.clamp_calls)
     m.output = ""
     mod.command("V3DRender")
-    check("Buffer memory (KB):    up to 1048576; address space taken now 131072 in 1 piece\n" in m.output.replace("\r", "")
+    check("Buffer memory (KB):    up to 1048576; address space taken now 262144 in 2 pieces\n" in m.output.replace("\r", "")
           and "buffers (BOs):" in m.output and "of 1023 (grows to 65535)" in m.output,
           "(0.30) *V3DRender: the area and the BO table")
     mod.finalise(0)
@@ -1816,7 +1819,7 @@ def test_030_clamp(data):
     check(initialise(mod, "NoWFI") is None, "loads with a 64 MB clamp")
     m.output = ""
     mod.command("V3DRender")
-    check("Buffer memory (KB):    up to 1048576; address space taken now 65536 in 1 piece (RISC OS gave less than the 131072 asked for)" in m.output,
+    check("Buffer memory (KB):    up to 1048576; address space taken now 131072 in 2 pieces (RISC OS gave less than the 131072 asked for)" in m.output,
           "(0.30) *V3DRender says the area is smaller than asked (%s)"
           % [l for l in m.output.splitlines() if "Buffer memory" in l])
     o, e = mod.swi(0, {})
@@ -1839,7 +1842,8 @@ def test_039_grow(data):
     o, e = mod.swi(0, {})
     check(o[4] == 48 << 20, "(0.39) V3DRender$Size read at first use: %d MB" % (o[4] >> 20))
     names = sorted(a["name"] for a in m.areas.values() if a["name"].startswith("V3DRender buffers"))
-    check(names == ["V3DRender buffers"], "(0.39) one piece to start: %s" % names)
+    check(names == ["V3DRender buffers", "V3DRender buffers 2"],
+          "(0.43) two pieces to start: %s" % names)
     A = SCRATCH + 0x8000
 
     def ioctl(req, payload):
@@ -1874,7 +1878,7 @@ def test_039_grow(data):
     m.output = ""
     mod.command("V3DRender")
     txt = m.output.replace("\r", "")
-    check("up to 49152; address space taken now 49152 in 3 pieces (2 added as buffers needed them, 0 given back)" in txt,
+    check("up to 49152; address space taken now 49152 in 3 pieces (1 added as buffers needed them, 0 given back)" in txt,
           "(0.39) *V3DRender: the pieces: %s" % [l for l in txt.splitlines() if "Buffer memory" in l])
     check("    file " in txt and ": 36864 KB" in txt, "(0.39) *V3DRender: each file's buffers: %s"
           % [l for l in txt.splitlines() if l.startswith("    file")])
@@ -1885,9 +1889,64 @@ def test_039_grow(data):
     check(len(names) == 3, "(0.39) pieces kept while a program has the GPU open")
     mod.swi(2, {0: f})
     names = sorted(a["name"] for a in m.areas.values() if a["name"].startswith("V3DRender buffers"))
-    check(names == ["V3DRender buffers"], "(0.39) empty pieces given back with the last program: %s" % names)
+    check(names == ["V3DRender buffers", "V3DRender buffers 2"],
+          "(0.43) empty pieces after the second given back with the last program: %s" % names)
     mod.finalise(0)
     check(not [a for a in m.areas.values() if a["name"].startswith("V3DRender")], "(0.39) all gone at the end")
+
+
+def test_043_area_room(data):
+    """(0.43) a piece that can't be made at its size is tried at half, down
+    to 16 MB; when none can be made it's logged once, counted, shown, and
+    not tried again for a second"""
+    m = Pi4()
+    mod = Module(m, data, 0x20010000)
+    check(initialise(mod, "NoWFI Piece 32 Size 128 Log $.V3DLog", early=False) is None, "(0.43) loads")
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    A = SCRATCH + 0x8000
+
+    def ioctl(req, payload):
+        m.uc.mem_write(A, payload)
+        out, e = mod.swi(3, {0: f, 1: req, 2: A})
+        res = out[0] - (1 << 32) if out[0] & 0x80000000 else out[0]
+        return res, bytes(m.uc.mem_read(A, len(payload)))
+
+    def bo(mb):
+        ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", mb << 20, 0, 0, 0))
+        return ret, struct.unpack("<IIII", b)[3]
+
+    def pieces():
+        return sorted((a["name"], a["pages"]) for a in m.areas.values() if a["name"].startswith("V3DRender buffers"))
+
+    check([p for _, p in pieces()] == [8192, 8192], "(0.43) two 32 MB pieces at first use: %s" % pieces())
+    check(bo(20)[0] == 0 and bo(20)[0] == 0, "(0.43) one BO in each")
+    m.da_room = 16 << 20                        # only 16 MB of address space left
+    ret, off = bo(14)
+    check(ret == 0 and (off >> 25) == 2 and ("V3DRender buffers 3", 4096) in pieces(),
+          "(0.43) the third piece made at 16 MB: %d %x %s" % (ret, off, pieces()))
+    m.da_room = 0                               # none at all
+    m.da_refused = 0
+    check(bo(14)[0] != 0, "(0.43) then a BO with nowhere to go is refused")
+    tried = m.da_refused
+    check(tried == 2, "(0.43) the fourth piece tried at 32 and 16 MB: %d" % tried)
+    check(bo(14)[0] != 0 and m.da_refused == tried, "(0.43) not tried again within a second")
+    m.output = ""
+    mod.command("V3DRender")
+    check("; 1 times RISC OS wouldn't make another piece" in m.output,
+          "(0.43) *V3DRender says so: %s" % [l for l in m.output.splitlines() if "Buffer memory" in l])
+    check("Buffer area: RISC OS wouldn't make another piece, even of 16 MB" in m.output, "(0.43) and its log has it")
+    m.time += 200
+    check(bo(14)[0] != 0 and m.da_refused == 2 * tried, "(0.43) tried again after a second")
+    m.output = ""
+    mod.command("V3DRender")
+    check(m.output.count("Buffer area: RISC OS wouldn't make another piece") == 1
+          and "; 2 times RISC OS wouldn't make another piece" in m.output, "(0.43) counted twice, logged once")
+    m.da_room = 1 << 40
+    m.time += 200
+    check(bo(14)[0] == 0, "(0.43) with room again, the fourth piece is made")
+    mod.swi(2, {0: f})
+    mod.finalise(0)
 
 
 def test_041_claims(data):
@@ -1974,7 +2033,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.42: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.43: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])
@@ -2102,6 +2161,7 @@ try:
     test_039_grow(open(sys.argv[1], "rb").read())
     test_040_draw(open(sys.argv[1], "rb").read())
     test_041_claims(open(sys.argv[1], "rb").read())
+    test_043_area_room(open(sys.argv[1], "rb").read())
 except (EmuError, UcError) as e:
     failures += 1
     print("FAIL:", e, "(after:", last_what[0], ")")

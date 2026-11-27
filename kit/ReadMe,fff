@@ -1,3 +1,10 @@
+V3DRender 0.43: kit 45, the buffer area when address space is short
+====================================================================
+Same tests as kit 44; Check, Scale and BOFrag load 0.43. *V3DRender's
+Buffer memory line now starts at 2 pieces (256 MB of address space) and
+says if RISC OS ever wouldn't make another piece. Please send Results
+and *V3DRender's output.
+
 V3DRender 0.42: kit 44, presents listed; the ARM's temperature
 ==============================================================
 Same tests as kit 43; Check, Scale and BOFrag load 0.42. New in

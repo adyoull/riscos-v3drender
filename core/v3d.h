@@ -180,7 +180,7 @@ struct v3d_stats
   /* (0.39) overflow memory a waiting bin job got late (after the pool
      was topped up); the area's segments made after the first, and given
      back */
-  uint32_t overflow_late, segs_grown, segs_shrunk, pad3;
+  uint32_t overflow_late, segs_grown, segs_shrunk, segs_failed;	/* (0.43) was pad3 */
   /* (0.40) cleans and invalidates not done, as promised at an import */
   uint32_t cache_skipped, pad4;
 };

@@ -885,16 +885,43 @@ seg_create (uint32_t s, uint32_t pages)
   return e;
 }
 
+/* (0.43) A piece that can't be made at 128 MB is tried at half, down to
+   16 MB: after a restart with 0 A.D. loaded, 0.39-0.42 couldn't add a
+   128 MB piece (the address space was taken) and refused every buffer
+   past the first piece, saying nothing. A failure is logged (the first
+   time) and counted, and nothing is tried again for a second, as each
+   try costs RISC OS calls on every refused buffer. */
+static uint32_t grow_failed_cs;
+static int grow_failed_logged;
+
 int
 plat_area_grow (struct v3d_dev *v3d, uint32_t s)
 {
   uint32_t lo = s << pi4.seg_shift, pages = 1u << pi4.seg_shift;
   if (s >= V3D_MAX_SEGS || lo >= v3d->area_pages || pi4.seg[s].area)
     return -1;
+  if (grow_failed_cs && plat_time_cs () - grow_failed_cs < 100)
+    return -1;
   if (pages > v3d->area_pages - lo)
     pages = v3d->area_pages - lo;
-  if (seg_create (s, pages))
-    return -1;
+  oserror *e;
+  while ((e = seg_create (s, pages)) && pages / 2 >= 4096)
+    pages /= 2;
+  if (e || !pi4.seg[s].area)
+    {
+      grow_failed_cs = plat_time_cs ();
+      if (!grow_failed_cs)
+	grow_failed_cs = 1;
+      v3d->stats.segs_failed++;
+      if (!grow_failed_logged)
+	{
+	  grow_failed_logged = 1;
+	  plat_log (v3d, "Buffer area: RISC OS wouldn't make another piece, even of 16 MB; its error",
+		    e ? e->errnum : 0);
+	}
+      return -1;
+    }
+  grow_failed_cs = 0;
   v3d->seg_base[s] = pi4.seg[s].base;
   v3d->seg_pages[s] = pi4.seg[s].pages;
   return 0;
@@ -916,7 +943,8 @@ ERROR_BLOCK (err_pt, 0x823E09, "There isn't 4 MB of contiguous memory for the GP
    if less), the first at first use and the rest as BOs need them (they
    go back when empty with no program using the GPU), so the size is now
    the most it may grow to: 1 GB unless set. The first segment is
-   halved down to 16 MB while the address space can't take it. The page
+   halved down to 16 MB while the address space can't take it. (0.43)
+   The second is made at first use too, and the first two are kept. The page
    table: 4 MB contiguous (OS_Memory 12), and a scratch page. */
 oserror *
 pi4_memory (struct v3d_dev *v3d)
@@ -969,6 +997,11 @@ pi4_memory (struct v3d_dev *v3d)
     v3d->seg_base[i] = 0, v3d->seg_pages[i] = 0;
   v3d->seg_base[0] = pi4.seg[0].base;
   v3d->seg_pages[0] = pi4.seg[0].pages;
+  /* (0.43) the second piece's address space taken now too (256 MB, as
+     0.38 took at load), while there's more likely to be room; kept
+     (v3d_area_shrink gives back only pieces after it) */
+  if (v3d->nsegs > 1)
+    plat_area_grow (v3d, 1);
   return 0;
 }
 
