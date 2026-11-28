@@ -578,7 +578,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 45 and out[8] != 0, "version 0.45, statistics in r8")
+    check(out[0] == 46 and out[8] != 0, "version 0.46, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -739,6 +739,14 @@ def main():
         mod.command("V3DRender")
         check("2 events counted, from *V3DRender counters" in m.output, "(0.45) and says it's the command's")
         check(mod.command("V3DRender", "counters 87", 3) is not None, "(0.45) *V3DRender counters 87: refused")
+        # (0.46) 0.45's table allowed 7 words, so 6 events at most (0 A.D. found it)
+        twelve = "counters 32 13 15 17 34 2 3 5 6 24 25 54"
+        check(mod.command("V3DRender", twelve, 13) is None and m.core.get(0x650) == 0xFFF,
+              "(0.46) *V3DRender counters with 12 events")
+        all32 = "counters " + " ".join(str(e) for e in range(32))
+        check(mod.command("V3DRender", all32, 33) is None and m.core.get(0x650) == 0xFFFFFFFF,
+              "(0.46) and with 32")
+        check(mod.command("V3DRender", all32 + " 40", 34) is not None, "(0.46) 33 refused")
         mod.command("V3DRender", "counters off", 3)
         m.output = ""
         mod.command("V3DRender", "counters", 1)
@@ -2124,7 +2132,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.45: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.46: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

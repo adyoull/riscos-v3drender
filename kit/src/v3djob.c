@@ -1711,6 +1711,7 @@ int
 main (int argc, char **argv)
 {
   int hang = 0, scale = 0, frag = 0;
+  unsigned wide = 0;
   const char *replay = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
@@ -1719,6 +1720,8 @@ main (int argc, char **argv)
       scale = 1;			/* (0.38) test 14 only */
     else if (!strcmp (argv[i], "scale1"))
       scale = 1, scale_one = 1;		/* (0.40) its first case only, drawn */
+    else if (!strcmp (argv[i], "csd") && i + 1 < argc)
+      wide = (unsigned) atoi (argv[++i]);	/* (0.46) test 8 alone, n workgroups */
     else if (!strcmp (argv[i], "frag"))
       frag = 1;				/* (0.39) test 16 only */
     else if (!strcmp (argv[i], "replay") && i + 1 < argc)
@@ -1750,6 +1753,22 @@ main (int argc, char **argv)
   ioctl_ (DRM_IOCTL_SYNCOBJ_CREATE, &sc);
   sync = sc.handle;
 
+  if (wide)
+    {
+      /* (0.46) one compute job of a known size, for reading the GPU's
+	 performance counters around it: n threads of 12 instructions */
+      if (wide > 65535)
+	wide = 65535;
+      printf ("\n8. Compute on every QPU: %u workgroups (12 instructions each)\n", wide);
+      test_csd_wide (wide);
+      struct drm_syncobj_destroy sd = { sync, 0 };
+      ioctl_ (DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
+      sys_close (file);
+      printf (fails ? "\n%d failed.\n" : "\nAll passed.\n", fails);
+      if (results)
+	fclose (results);
+      return fails != 0;
+    }
   if (frag)
     {
       printf ("\n16. Buffers in Mesa's sizes (0.39): the area fills, and grows\n");

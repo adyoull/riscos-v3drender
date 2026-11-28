@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.46: `*V3DRender counters` takes 32 events; what the QPU counters count (28 November 2026)
+
+- **Fixed:** `*V3DRender counters` took at most 6 events ("Invalid number of parameters" above that), because the command table still allowed 7 words. It now allows 33 (the word `counters` and 32 events). 0 A.D. found it. Reason 7 was never affected.
+- **What the QPU counters count,** measured on the owner's Pi 4 with 0.45 and a compute job of a known size (`V3DJob csd <n>`: n threads of a 12-instruction program):
+  - **16 (valid instructions)** is a total over all the QPUs, one count for each instruction a thread issues: 49,152 instructions gave 61,722, and 786,420 gave 987,144 twice over (both 1.255 times, a few cycles a thread for starting and ending). So 15 and 14 (fragment, and vertex/coordinate shading, counted "when not stalled") are instruction cycles summed over the QPUs. Their upper limit is 8 times the cycle count (8 QPUs), not 1 times.
+  - **Compute threads aren't in 14** (0 for the whole job). **86 (compute-active-cycles)** counts the GPU's own cycles while compute runs, not QPU cycles.
+  - **13 (idle)** only counts while the QPUs have work. With nothing running it hardly moves, so it isn't "8 × cycles minus busy".
+- **Kit 48:** `V3DJob csd <n>` runs test 8 alone with n workgroups (up to 65535), to read the counters around a known job.
+- **Tests:** host 5472; emulator 356,021 (one expectation still said 0.45: fixed and that test run again). The emulator now refuses a command with more or fewer words than the module's table allows, as RISC OS does (so 0.45's limit would have failed), and runs `*V3DRender counters` with 12 and 32 events.
+
 ## 0.45: the GPU's performance counters, for !GPUTop and `*V3DRender counters` (27 November 2026)
 
 - **RISC3D reason 7** (flags bit 6; RISC3D's `RISC3D_Counters`, &5AF88, to come), as agreed with RISC3D:

@@ -28,7 +28,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"V3DRender"
-help:	.asciz	"V3DRender\t0.45 (27 Nov 2026) Pi 4 GPU driver (V3D 4.2), after Linux's v3d"
+help:	.asciz	"V3DRender\t0.46 (28 Nov 2026) Pi 4 GPU driver (V3D 4.2), after Linux's v3d"
 swi_names:
 	.asciz	"V3DRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -36,7 +36,7 @@ commands:
 	.asciz	"V3DRender"
 	.align	2
 	.word	cm_command_0 - module_start
-	.word	0x00070000			@ 0-7 parameters
+	.word	0x00210000			@ 0-33 parameters (counters and 32 events)
 	.word	0
 	.word	cmd_help - module_start
 	.asciz	"V3DClock"

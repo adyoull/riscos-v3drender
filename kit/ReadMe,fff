@@ -1,3 +1,10 @@
+V3DRender 0.46: kit 48
+======================
+Same tests as kit 47; Check, Scale and BOFrag load 0.46.
+*V3DRender counters now takes up to 32 events. New: V3DJob csd <n>
+runs one compute job of n workgroups (12 instructions each), to read
+the performance counters around a job of known size.
+
 V3DRender 0.45: kit 47, the GPU's performance counters
 ======================================================
 Same tests as kit 46; Check, Scale and BOFrag load 0.45. New:

@@ -324,6 +324,7 @@ V3DRender registers with RISC3D flags bit 6 and answers driver reason 7 (RISC3D'
 - **r1 = 2, read:** r2 → a buffer, r3 = its size; V3DRender writes up to 400 bytes and returns 400 in r3:
   `{ u32 count; u32 events[32]; u32 task; u64 now_ns; u64 values[32]; }` (task: the selecting task, 0 for `*V3DRender counters`; now_ns: the generic timer's; values: since the select).
 - The hardware counters are 32 bits; V3DRender adds their differences into 64-bit totals on every call into it and every read, and samples before a reset, so totals don't wrap. With nothing selected, nothing is read or programmed.
+- **Reading the QPU counters** (measured on a Pi 4, 0.46): 14, 15 and 16 are totals over all 8 QPUs, one count an instruction issued (a 12-instruction compute thread counts about 15), so their ceiling is 8 × the cycle count (32). Compute threads aren't in 14; 86 counts the GPU's own cycles while compute runs. 13 (idle) counts only while the QPUs have work.
 - `*V3DRender counters <event> ...` selects too (no owning task), `*V3DRender counters` lists the totals by name, `*V3DRender counters off` stops.
 
 ## RISC3D reason 6: statistics, for !GPUTop (0.44)

@@ -257,7 +257,10 @@ class Module:
         return cmds
 
     def command(self, name, tail="", argc=0):
-        code, _ = self.commands()[name]
+        code, info = self.commands()[name]
+        # as the OS: a count outside the table's range never reaches the module
+        if argc < (info & 0xFF) or argc > (info >> 16 & 0xFF):
+            return "Invalid number of parameters"
         t = SCRATCH + 0x2000
         self.m.uc.mem_write(t, tail.encode() + b"\r")
         out, v, _ = self.m.call(code, {0: t, 1: argc, 12: self.m.pw})
