@@ -2405,7 +2405,7 @@ test_039_area (void)
    record; each pixel's s and t interpolated at its centre (the strip's
    corners), looked up with the interpreter's texture unit, made 8-bit
    (the tile buffer's RGBA8) and stored in the store's format. */
-static unsigned djobs, dbad;
+static unsigned djobs, dbad, gridded;
 static const char *dwhy;
 
 static uint32_t
@@ -2431,6 +2431,43 @@ packet_len (uint8_t op)
     case 29: return 13;
     default: return 0;
     }
+}
+
+/* (0.47) a draw's pixels: the texture's s0..s1, t0..t1 over w x h (the
+   strip's, or a grid's from its corners) */
+static void
+draw_rect (const uint8_t *u, float s0, float t0, float s1, float t1, uint32_t w, uint32_t h,
+	   uint64_t sg, uint32_t dst)
+{
+  uint32_t fmt = (uint32_t) (sg >> 12) & 63, stride = (uint32_t) (sg >> 28) & 0xFFFFF;
+  uint32_t bpp = fmt == 27 ? 4 : 2;
+  for (uint32_t y = 0; y < h; y++)
+    for (uint32_t x = 0; x < w; x++)
+      {
+	float s = s0 + (s1 - s0) * ((float) x + 0.5f) / (float) w;
+	float t = t0 + (t1 - t0) * ((float) y + 0.5f) / (float) h;
+	uint32_t words[2];
+	char why[100];
+	if (qpusim_lookup (rd32 (u), rd32 (u + 4), s, t, gpu_ptr, words, why, sizeof why))
+	  {
+	    dbad++, dwhy = "a lookup";
+	    return;
+	  }
+	uint8_t c[4];
+	for (int k = 0; k < 4; k++)
+	  {
+	    float v = qpusim_f16_to_f32 ((uint16_t) (words[k / 2] >> (16 * (k & 1))));
+	    v = v < 0 ? 0 : v > 1 ? 1 : v;
+	    c[k] = (uint8_t) (v * 255.0f + 0.5f);
+	  }
+	uint8_t *m = gpu_ptr (dst + y * stride + x * bpp, bpp);
+	if (!m)
+	  {
+	    dbad++, dwhy = "a store outside the buffers";
+	    return;
+	  }
+	pack (fmt, c, m);
+      }
 }
 
 static void
@@ -2486,20 +2523,76 @@ exec_draw (uint32_t start, uint32_t end)
       i += n;
     }
   uint8_t *r = rec ? gpu_ptr (rec, 36 + 32) : 0;
-  if (!w || !h || !sg || !r || nattr != 2 || prims != 5 || count != 4 || (sg & 0x70))
+  int grid = prims == 4;		/* (0.47) DRAW_GRID: separate triangles */
+  if (!w || !h || !sg || !r || nattr != 2 || (grid ? !count || count % 6 : prims != 5 || count != 4)
+      || (sg & 0x70))
     {
       dbad++, dwhy = "lists not as drawn";
       return;
     }
-  uint8_t *u = gpu_ptr (rd32 (r + 16), 8), *xy = gpu_ptr (rd32 (r + 36), 32), *st = gpu_ptr (rd32 (r + 52), 32);
-  if (!u || !xy || !st || r[3] != 2 || rd32 (xy + 24) != w << 8 || rd32 (xy + 28) != h << 8
-      || rd32 (xy) || rd32 (xy + 4))
+  uint8_t *u = gpu_ptr (rd32 (r + 16), 8), *xy = gpu_ptr (rd32 (r + 36), 8 * count),
+    *st = gpu_ptr (rd32 (r + 52), 8 * count);
+  if (!u || !xy || !st || r[3] != 2)
     {
       dbad++, dwhy = "the shader record or vertices";
       return;
     }
-  uint32_t fmt = (uint32_t) (sg >> 12) & 63, stride = (uint32_t) (sg >> 28) & 0xFFFFF;
-  uint32_t bpp = fmt == 27 ? 4 : 2;
+  if (grid)
+    {
+      /* the triangles: inside the rectangle, covering it exactly (their
+	 areas add up to it), each vertex's s, t the strip's at its place;
+	 then drawn as the strip would be, from the corners' s, t */
+      uint64_t area2 = 0;
+      int corners = 0;
+      float s0 = 0, t0 = 0, s1 = 0, t1 = 0;
+      for (uint32_t i = 0; i < count; i += 3)
+	{
+	  int64_t px[3], py[3];
+	  for (int k = 0; k < 3; k++)
+	    {
+	      px[k] = (int32_t) rd32 (xy + 8 * (i + k)), py[k] = (int32_t) rd32 (xy + 8 * (i + k) + 4);
+	      if (px[k] < 0 || py[k] < 0 || px[k] > (int64_t) w << 8 || py[k] > (int64_t) h << 8)
+		{
+		  dbad++, dwhy = "a grid vertex outside the rectangle";
+		  return;
+		}
+	      float fs, ft;
+	      memcpy (&fs, st + 8 * (i + k), 4), memcpy (&ft, st + 8 * (i + k) + 4, 4);
+	      if (!px[k] && !py[k])
+		s0 = fs, t0 = ft, corners |= 1;
+	      if (px[k] == (int64_t) w << 8 && py[k] == (int64_t) h << 8)
+		s1 = fs, t1 = ft, corners |= 2;
+	    }
+	  int64_t cr = (px[1] - px[0]) * (py[2] - py[0]) - (py[1] - py[0]) * (px[2] - px[0]);
+	  area2 += (uint64_t) (cr < 0 ? -cr : cr);
+	}
+      if (corners != 3 || area2 != (uint64_t) 2 * w * h << 16)
+	{
+	  dbad++, dwhy = "the grid doesn't cover the rectangle";
+	  return;
+	}
+      for (uint32_t i = 0; i < count; i++)
+	{
+	  float fs, ft;
+	  memcpy (&fs, st + 8 * i, 4), memcpy (&ft, st + 8 * i + 4, 4);
+	  float x = (float) (int32_t) rd32 (xy + 8 * i) / 256.0f / (float) w;
+	  float y = (float) (int32_t) rd32 (xy + 8 * i + 4) / 256.0f / (float) h;
+	  float es = s0 + (s1 - s0) * x - fs, et = t0 + (t1 - t0) * y - ft;
+	  if (es > 1e-5f || es < -1e-5f || et > 1e-5f || et < -1e-5f)
+	    {
+	      dbad++, dwhy = "a grid vertex's s, t";
+	      return;
+	    }
+	}
+      gridded++;
+      draw_rect (u, s0, t0, s1, t1, w, h, sg, dst);
+      return;
+    }
+  if (rd32 (xy + 24) != w << 8 || rd32 (xy + 28) != h << 8 || rd32 (xy) || rd32 (xy + 4))
+    {
+      dbad++, dwhy = "the shader record or vertices";
+      return;
+    }
   /* the first draw's lists and records, for test/host/cldraw.py */
   static int dumped;
   const char *dir = getenv ("V3D_DRAW_DUMP");
@@ -2518,33 +2611,7 @@ exec_draw (uint32_t start, uint32_t end)
     }
   float s0, t0, s1, t1;
   memcpy (&s0, st, 4), memcpy (&t0, st + 4, 4), memcpy (&s1, st + 24, 4), memcpy (&t1, st + 28, 4);
-  for (uint32_t y = 0; y < h; y++)
-    for (uint32_t x = 0; x < w; x++)
-      {
-	float s = s0 + (s1 - s0) * ((float) x + 0.5f) / (float) w;
-	float t = t0 + (t1 - t0) * ((float) y + 0.5f) / (float) h;
-	uint32_t words[2];
-	char why[100];
-	if (qpusim_lookup (rd32 (u), rd32 (u + 4), s, t, gpu_ptr, words, why, sizeof why))
-	  {
-	    dbad++, dwhy = "a lookup";
-	    return;
-	  }
-	uint8_t c[4];
-	for (int k = 0; k < 4; k++)
-	  {
-	    float v = qpusim_f16_to_f32 ((uint16_t) (words[k / 2] >> (16 * (k & 1))));
-	    v = v < 0 ? 0 : v > 1 ? 1 : v;
-	    c[k] = (uint8_t) (v * 255.0f + 0.5f);
-	  }
-	uint8_t *m = gpu_ptr (dst + y * stride + x * bpp, bpp);
-	if (!m)
-	  {
-	    dbad++, dwhy = "a store outside the buffers";
-	    return;
-	  }
-	pack (fmt, c, m);
-      }
+  draw_rect (u, s0, t0, s1, t1, w, h, sg, dst);
 }
 
 /* a render job: a plain present's list, or (with a generic tile list) a draw's */
@@ -2651,12 +2718,15 @@ test_038_scale (void)
       { { 600, 450, 75, 50, 0, 0 } }, 1 },
   };
   static uint8_t before[sizeof pscr];
-  /* (0.40) each case computed (0.38's way), then drawn */
-  for (unsigned kk = 0; kk < 2 * (sizeof cases / sizeof cases[0]); kk++)
+  /* (0.40) each case computed (0.38's way), then drawn; (0.47) then
+     drawn as grids of triangles, 14 and 5 pixels a cell (DRAW_GRID) */
+  unsigned ncases = sizeof cases / sizeof cases[0], grids0 = gridded;
+  for (unsigned kk = 0; kk < 4 * ncases; kk++)
     {
-      unsigned k = kk % (sizeof cases / sizeof cases[0]);
-      int drawn = kk >= sizeof cases / sizeof cases[0];
+      unsigned k = kk % ncases;
+      int drawn = kk >= ncases;
       dev->present.draw = drawn;
+      dev->present.draw_debug = kk >= 3 * ncases ? 5u << 16 : kk >= 2 * ncases ? 14u << 16 : 0;
       present_exec = drawn ? exec_any : exec_present;
       int is565 = cases[k].fourcc == DRM_FORMAT_RGB565;
       uint32_t cpp = is565 ? 2 : 4;
@@ -2704,8 +2774,10 @@ test_038_scale (void)
       CHECK (syncobj_done (f, out));
       CHECK (scaled_wrong (sp, &b, cases[k].r, cases[k].nr, before) == 0);
     }
-  printf ("  scaled: %u compute jobs, %u threads, %u instructions, %u lookups, %u writes; %u drawn\n",
-	  csd_jobs, qst.threads, qst.instructions, qst.lookups, qst.writes, djobs);
+  dev->present.draw_debug = 0;
+  CHECK (gridded - grids0 >= 2 * ncases);	/* (0.47) every rectangle, as a grid */
+  printf ("  scaled: %u compute jobs, %u threads, %u instructions, %u lookups, %u writes; %u drawn (%u as grids)\n",
+	  csd_jobs, qst.threads, qst.instructions, qst.lookups, qst.writes, djobs, gridded - grids0);
   /* (0.40) a draw's order: its bin job after the program's frame (its
      in_sync) and after the last draw's render job (the shared tile
      memory); out_sync on its render job */

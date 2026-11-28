@@ -323,6 +323,7 @@ struct v3d_dev
     uint32_t drawn_rects;
     int draw;
     uint32_t draw_debug;		/* (0.40) variants for the Pi: see v3d_present.c */
+    uint32_t grid_key[4];		/* (0.47) the grid's vertices written: bin buffer, w, h, cell */
     uint32_t last_error;
     /* (0.42) the last V3D_PRESENT_LOG presents, as asked, for
        *V3DRender presents: n counts them all, log[n % size] is the next */

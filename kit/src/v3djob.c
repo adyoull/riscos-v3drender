@@ -367,16 +367,23 @@ test_csd (void)
    its own number, so that threads run on every QPU. Mesa's programs on
    the Pi 4 draw a few tiles, then stop with pixels waiting for fragment
    shaders; if some QPUs never finish a thread, this stops too. */
+static unsigned csd_nops;		/* (0.47) no-ops put first in each thread */
+static unsigned csd_sg = 1;		/* (0.47) workgroups a supergroup (1-15) */
+
 static void
 test_csd_wide (unsigned groups)
 {
   struct bo code, unif, out;
-  if (bo_new (&code, 4096) || bo_new (&unif, 4096) || bo_new (&out, groups * 4 + 4096))
+  if (csd_nops > 1000)
+    csd_nops = 1000;
+  if (bo_new (&code, 16384) || bo_new (&unif, 4096) || bo_new (&out, groups * 4 + 4096))
     {
       check (0, "buffers for the compute job");
       return;
     }
-  memcpy (code.cpu, csd_wide, sizeof csd_wide);
+  for (unsigned i = 0; i < csd_nops; i++)	/* nop ; nop */
+    ((uint64_t *) code.cpu)[i] = 0x3c003186bb800000ull;
+  memcpy ((uint64_t *) code.cpu + csd_nops, csd_wide, sizeof csd_wide);
   uint32_t *o = (uint32_t *) out.cpu;
   for (unsigned i = 0; i < groups + 1024; i++)
     o[i] = 0xDEADBEEF;
@@ -386,7 +393,7 @@ test_csd_wide (unsigned groups)
   uint32_t handles[3] = { code.handle, unif.handle, out.handle };
   struct drm_v3d_submit_csd c = {
     .cfg = { groups << 16, 1u << 16, 1u << 16,
-	     (1u << 8) | (0u << 12) | 16,		/* 1 per supergroup, 1 batch, 16 each */
+	     (csd_sg << 8) | ((csd_sg - 1) << 12) | 16,	/* n per supergroup (batches as many), 16 each */
 	     groups - 1,				/* batches - 1 */
 	     code.gpu | 4 | 2,				/* propagate NaNs; single segment */
 	     unif.gpu },
@@ -1707,11 +1714,65 @@ test_frag (void)
     }
 }
 
+/* Test 18 (0.47): n scaled presents drawn with *V3DRender scale draw
+   <variant> (800x500 to 1600x1000, nearest): a known number of quads,
+   for reading the performance counters around (cycles a quad with big
+   triangles or a grid of small ones, a lookup or a constant colour).
+   The screen's patch is put back after. */
+static void
+test_quads (unsigned n, unsigned variant)
+{
+  struct sys_screen scr;
+  struct scr_kind k;
+  const char *e = sys_screen (&scr);
+  if (e || screen_kind (&scr, &k) || k.bpp != 4 || scr.width < 1600 || scr.height < 1000)
+    {
+      printf ("  (skipped: needs a 32bpp screen of at least 1600x1000)\n");
+      return;
+    }
+  char cmd[64];
+  snprintf (cmd, sizeof cmd, "V3DRender scale draw %u", variant);
+  if (sys_cli (cmd))
+    {
+      check (0, "*V3DRender scale draw (0.40 or later)");
+      return;
+    }
+  struct src big = { .fourcc = DRM_FORMAT_ABGR8888, .w = 800, .h = 500, .ph = 504 };
+  uint8_t *saved = malloc ((size_t) 1000 * scr.stride);
+  if (!saved || bo_new (&big.b, 800 * 504 * 4))
+    {
+      check (0, "memory for the test");
+      free (saved);
+      sys_cli ("V3DRender scale compute");
+      return;
+    }
+  for (unsigned y = 0; y < 1000; y++)
+    memcpy (saved + (size_t) y * scr.stride, scr.base + (size_t) y * scr.stride, 1600 * 4);
+  src_fill (&big);
+  struct drm_riscos_present_rect all = { 0, 0, 1600, 1000, 0, 0 };
+  unsigned t0 = now_cs (), bad = 0;
+  for (unsigned i = 0; i < n && !bad; i++)
+    {
+      int r = present_scaled (&big, DRM_RISCOS_PRESENT_SCALE, 1600, 1000, &all, 1, sync);
+      bad = r ? 1 : wait_sync (200) != 0;
+    }
+  unsigned took = now_cs () - t0;
+  for (unsigned y = 0; y < 1000; y++)
+    memcpy (scr.base + (size_t) y * scr.stride, saved + (size_t) y * scr.stride, 1600 * 4);
+  free (saved);
+  bo_free (&big.b);
+  sys_cli ("V3DRender scale compute");
+  char what[120];
+  snprintf (what, sizeof what, "%u presents drawn (variant %u, grid %u px): %u cs, %u quads each",
+	    n, variant, (variant >> 16) & 255, took, 1600 * 1000 / 4);
+  check (!bad, what);
+}
+
 int
 main (int argc, char **argv)
 {
   int hang = 0, scale = 0, frag = 0;
-  unsigned wide = 0;
+  unsigned wide = 0, quads = 0, variant = 0;
   const char *replay = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
@@ -1721,7 +1782,17 @@ main (int argc, char **argv)
     else if (!strcmp (argv[i], "scale1"))
       scale = 1, scale_one = 1;		/* (0.40) its first case only, drawn */
     else if (!strcmp (argv[i], "csd") && i + 1 < argc)
-      wide = (unsigned) atoi (argv[++i]);	/* (0.46) test 8 alone, n workgroups */
+      {
+	wide = (unsigned) atoi (argv[++i]);	/* (0.46) test 8 alone, n workgroups */
+	if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
+	  {
+	    csd_nops = (unsigned) atoi (argv[++i]);	/* (0.47) and that many no-ops first */
+	    if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9')
+	      csd_sg = (unsigned) atoi (argv[++i]), csd_sg = csd_sg > 15 ? 15 : csd_sg;
+	  }
+      }
+    else if (!strcmp (argv[i], "quads") && i + 2 < argc)
+      quads = (unsigned) atoi (argv[i + 1]), variant = (unsigned) strtoul (argv[i + 2], 0, 0), i += 2;
     else if (!strcmp (argv[i], "frag"))
       frag = 1;				/* (0.39) test 16 only */
     else if (!strcmp (argv[i], "replay") && i + 1 < argc)
@@ -1753,13 +1824,25 @@ main (int argc, char **argv)
   ioctl_ (DRM_IOCTL_SYNCOBJ_CREATE, &sc);
   sync = sc.handle;
 
+  if (quads)
+    {
+      printf ("\n18. Quads drawn, for the counters (0.47)\n");
+      test_quads (quads, variant);
+      struct drm_syncobj_destroy sd = { sync, 0 };
+      ioctl_ (DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
+      sys_close (file);
+      printf (fails ? "\n%d failed.\n" : "\nAll passed.\n", fails);
+      if (results)
+	fclose (results);
+      return fails != 0;
+    }
   if (wide)
     {
       /* (0.46) one compute job of a known size, for reading the GPU's
 	 performance counters around it: n threads of 12 instructions */
       if (wide > 65535)
 	wide = 65535;
-      printf ("\n8. Compute on every QPU: %u workgroups (12 instructions each)\n", wide);
+      printf ("\n8. Compute on every QPU: %u workgroups (%u instructions each)\n", wide, 12 + csd_nops);
       test_csd_wide (wide);
       struct drm_syncobj_destroy sd = { sync, 0 };
       ioctl_ (DRM_IOCTL_SYNCOBJ_DESTROY, &sd);

@@ -168,6 +168,7 @@ forget (struct v3d_present *p)
   p->cl_cpu = 0;
   p->code_handle = 0;
   p->draw_code_handle = p->bin_handle = p->bin_bytes = 0;	/* (0.40) */
+  p->grid_key[0] = 0;
   p->draw_last.seq = 0;
   p->scr_handle = p->stage_handle = 0;
   p->scr_bytes = p->stage_bytes = 0;
@@ -633,6 +634,7 @@ bin_buffer (struct v3d_dev *v3d, uint32_t bytes)
   p->bin_handle = c.handle;
   p->bin_gpu = c.offset;
   p->bin_bytes = c.size;
+  p->grid_key[0] = 0;			/* (0.47) a new buffer: the grid isn't in it */
   return 0;
 }
 
@@ -647,7 +649,33 @@ struct draw
   uint32_t code, tile_alloc, tile_state;
   uint32_t bcl, bcl_end, rcl, rcl_end;
   uint32_t debug;			/* *V3DRender scale draw <n>: DRAW_* */
+  uint32_t grid;			/* (0.47) DRAW_GRID's vertices: Xs, Ys, then s, t */
 };
+
+static uint32_t grid_vertices (uint32_t w, uint32_t h, uint32_t g);
+
+/* (0.47) the grid's vertices at cpu (GPU address gpu): XY in 1/256
+   pixels (ints), then s, t (floats) for the same points, the texture's
+   coordinates over the rectangle as the strip's */
+static void
+grid_write (uint8_t *cpu, uint32_t w, uint32_t h, uint32_t g, uint32_t sx, uint32_t sy,
+	    uint32_t sw, uint32_t sh)
+{
+  uint32_t nv = grid_vertices (w, h, g), k = 0;
+  for (uint32_t y = 0; y < h; y += g)
+    for (uint32_t x = 0; x < w; x += g)
+      {
+	uint32_t x1 = x + g < w ? x + g : w, y1 = y + g < h ? y + g : h;
+	uint32_t px[6] = { x, x1, x, x1, x1, x }, py[6] = { y, y, y1, y, y1, y1 };
+	for (int i = 0; i < 6; i++, k++)
+	  {
+	    put32 (cpu + 8 * k, px[i] << 8);
+	    put32 (cpu + 8 * k + 4, py[i] << 8);
+	    put32 (cpu + 8 * nv + 8 * k, v3d_f32_ratio (sx + px[i], sw));
+	    put32 (cpu + 8 * nv + 8 * k + 4, v3d_f32_ratio (sy + py[i], sh));
+	  }
+      }
+}
 
 /* variants, to find faults on the Pi: a constant colour instead of the
    lookup (magenta); the viewport's centre at the frame's (Mesa's, the
@@ -660,6 +688,18 @@ struct draw
 #define DRAW_HANG_END 64u		/* the render job waits at its end: reset, *V3DDump */
 #define DRAW_VARY 128u			/* fragment: the varyings as the colour */
 #define DRAW_2WAY 256u			/* fragment: two threads a QPU, not four */
+/* (0.47) bits 16-23: the rectangle drawn as a grid of cells this many
+   pixels square, two triangles each (separate triangles, as a game's
+   meshes), to measure what small triangles cost the GPU against two big
+   ones. The vertices go after the binner's memory in its buffer. */
+#define DRAW_GRID(d) ((((d) >> 16) & 0xFFu) >= 4 ? ((d) >> 16) & 0xFFu : 0u)	/* 4 to 255 */
+
+/* the grid's vertex count and bytes (two arrays of 8 bytes a vertex) */
+static uint32_t
+grid_vertices (uint32_t w, uint32_t h, uint32_t g)
+{
+  return udiv (w + g - 1, g) * udiv (h + g - 1, g) * 6;
+}
 
 static int
 draw_lists (uint8_t *m, uint32_t at, struct draw *d)
@@ -707,12 +747,13 @@ draw_lists (uint8_t *m, uint32_t at, struct draw *d)
   /* the attributes: 0 Xs, Ys (ints, read by both), 1 s, t (floats, the
      vertex shader's) */
   uint8_t *a = m + ATTR;
-  put32 (a, at + XY);
+  uint32_t gc = DRAW_GRID (d->debug), nv = gc ? grid_vertices (d->w, d->h, gc) : 4;
+  put32 (a, gc ? d->grid : at + XY);
   a[4] = 2 | 6 << 2 | 1 << 5 | 1 << 7;	/* vec2, int, signed, read as int */
   a[5] = 2 | 2 << 4;
   put32 (a + 8, 8);
   put32 (a + 12, 0xFFFFFF);
-  put32 (a + 16, at + ST);
+  put32 (a + 16, gc ? d->grid + nv * 8 : at + ST);
   a[20] = 2 | 2 << 2;			/* vec2, float */
   a[21] = 0 | 2 << 4;
   put32 (a + 24, 8);
@@ -778,7 +819,10 @@ draw_lists (uint8_t *m, uint32_t at, struct draw *d)
   PK (&b, 91, 5, { 0, 4, 0xF }, { 16, 16, 0x3F80 });	/* Sample State: all, coverage 1 */
   PK (&b, 71, 2, { 0, 4, 2 }, { 4, 4, 2 });	/* VCM Cache Size */
   PK (&b, 64, 5, { 0, 32, (at + REC) | 2 });	/* GL Shader State: two attributes */
-  PK (&b, 36, 10, { 0, 8, 5 }, { 8, 32, 4 }, { 40, 32, 0 });	/* Vertex Array Prims: a strip of 4 */
+  if (gc)				/* Vertex Array Prims: the grid's triangles */
+    PK (&b, 36, 10, { 0, 8, 4 }, { 8, 32, nv }, { 40, 32, 0 });
+  else					/* or a strip of 4 */
+    PK (&b, 36, 10, { 0, 8, 5 }, { 8, 32, 4 }, { 40, 32, 0 });
   PK0 (&b, 4);				/* Flush */
   if (b.n > RCL - BCL)
     return 0;
@@ -846,9 +890,10 @@ present_drawn (struct v3d_dev *v3d, int f, const struct drm_riscos_present *a,
     return -V3D_EINVAL;
   uint32_t sw = a->scaled_width, sh = a->scaled_height;
   struct clipped c;
-  uint32_t left = 0, done = 0;
+  uint32_t left = 0, done = 0, gc = DRAW_GRID (p->draw_debug), gall = 0, goff = 0;
   for (uint32_t i = 0; i < a->rect_count; i++)
-    left += clip (&r[i], sw, sh, s, &c);
+    if (clip (&r[i], sw, sh, s, &c))
+      left++, gall += gc ? grid_vertices (c.w, c.h, gc) * 16 : 0;
   for (uint32_t i = 0; i < a->rect_count; i++)
     {
       if (!clip (&r[i], sw, sh, s, &c))
@@ -856,7 +901,10 @@ present_drawn (struct v3d_dev *v3d, int f, const struct drm_riscos_present *a,
       uint32_t tiles = ((c.w + TILE - 1) / TILE) * ((c.h + TILE - 1) / TILE);
       uint32_t state = (tiles * 256 + 4095) & ~4095u;
       uint32_t alloc = ((tiles * DRAW_BLOCK + 4095) & ~4095u) + 8192 + 256 * 1024;
-      int ret = bin_buffer (v3d, state + alloc);
+      /* (0.47) a grid's vertices at the top of the binner's buffer,
+	 above its tile memory, each rectangle's in its own place */
+      uint32_t gbytes = gc ? grid_vertices (c.w, c.h, gc) * 16 : 0;
+      int ret = bin_buffer (v3d, state + alloc + gall);
       if (ret)
 	return ret;
       int bin_bo = v3d_lookup_bo (v3d, p->file, p->bin_handle);
@@ -878,7 +926,24 @@ present_drawn (struct v3d_dev *v3d, int f, const struct drm_riscos_present *a,
 	.code = p->draw_code_gpu,
 	.tile_state = p->bin_gpu, .tile_alloc = p->bin_gpu + state,
 	.debug = p->draw_debug,
+	.grid = p->bin_gpu + p->bin_bytes - gall + goff,
       };
+      /* (0.47) written when the rectangles change: a test's repeated
+	 presents (what DRAW_GRID is for) rewrite nothing while an earlier
+	 draw may still be reading them */
+      if (gc && (p->grid_key[0] != d.grid || p->grid_key[1] != (c.w | c.h << 16)
+		 || p->grid_key[2] != (gc | c.sx << 8 | c.sy << 20) || p->grid_key[3] != (sw | sh << 16)))
+	{
+	  uint8_t *gcpu = (uint8_t *) v3d_bo_cpu (v3d, bin_bo) + (d.grid - p->bin_gpu);
+	  grid_write (gcpu, c.w, c.h, gc, c.sx, c.sy, sw, sh);
+	  plat_barrier ();
+	  if (left == 1)		/* (one key: only a single rectangle's is kept) */
+	    {
+	      p->grid_key[0] = d.grid, p->grid_key[1] = c.w | c.h << 16;
+	      p->grid_key[2] = gc | c.sx << 8 | c.sy << 20, p->grid_key[3] = sw | sh << 16;
+	    }
+	}
+      goff += gbytes;
       if (!draw_lists (m, at, &d))
 	return -V3D_E2BIG;
       plat_barrier ();

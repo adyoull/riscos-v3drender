@@ -1,3 +1,11 @@
+V3DRender 0.47: kit 49
+======================
+Same tests as kit 48; Check, Scale and BOFrag load 0.47. New:
+V3DJob quads <n> <variant> draws n scaled presents (1600x1000) as
+*V3DRender scale draw <variant> (bits 16-23: a grid of triangles that
+many pixels square), for reading the performance counters around;
+V3DJob csd <n> [<no-ops> [<workgroups a supergroup>]].
+
 V3DRender 0.46: kit 48
 ======================
 Same tests as kit 47; Check, Scale and BOFrag load 0.46.

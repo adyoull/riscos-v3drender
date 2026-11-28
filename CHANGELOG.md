@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.47: the GPU's quad rate measured; the QPU counters' ceiling corrected to 2 × cycles (28 November 2026)
+
+- **Correction to 0.46:** the QPU counters' ceiling is **2 × the cycle count, not 8 ×**. A QPU issues one 16-lane instruction every 4 cycles (it is 4 lanes wide; the Pi 4's GPU is 8 QPUs × 4 lanes × 2 operations × 500 MHz = 32 GFLOPS). Measured on the owner's Pi: compute threads with 200 or 400 extra no-ops, 15 workgroups a supergroup (all QPUs busy), cost 0.53 GPU cycles an extra instruction (1.87 instructions a cycle across the GPU). With 1 workgroup a supergroup (one QPU at a time) they cost 4.0 cycles each. 16 still counts one per instruction issued (0.46's finding).
+- **What a quad costs this GPU** (`V3DJob quads <n> <variant>`, 20 scaled presents of 1600x1000 = 8 million quads, render-thread cycles (29) a valid quad (3)):
+
+  | drawn as | shader | cycles a quad | fragment instructions a quad (15 ÷ 3) | QPU issue, of 2 × cycles |
+  |---|---|---|---|---|
+  | two triangles | constant colour | 2.49 | 2.5 | 50% |
+  | two triangles | one texture lookup | 4.30 | 6.0 | 70% |
+  | triangles of 98 px (14 px cells) | one lookup | 4.27 (4.87 a covered quad: 14% more quads, partly covered) | 6.0 | 70% |
+  | triangles of 18 px (6 px cells) | one lookup | 4.41 (5.87 a covered quad: 33% more) | 6.0 | 80% (with vertices) |
+  | triangles of 800 px (40 px cells) | one lookup | 4.28 | 6.0 | 70% |
+
+  So a quad costs about its fragment shader's instructions (a 16-pixel thread is 4 quads) at 50-80% of the QPUs' issue rate, and small triangles cost only the extra partly covered quads they make. 0 A.D.'s 8 to 9 cycles a quad, with about 10 fragment instructions a quad, is this GPU's pace for its shaders.
+- **`*V3DRender scale draw <variant>`, bits 16-23 (4-255):** the drawn scaled present as a grid of cells that many pixels square, two separate triangles each, for measuring. Its vertices go at the top of the binner's buffer. Off by default; the variant is a test setting.
+- **Kit 49:** `V3DJob quads <n> <variant>` (test 18: n drawn scaled presents, the screen's patch put back after); `V3DJob csd <n> [<no-ops> [<workgroups a supergroup>]]`.
+- **Tests:** host 5553, emulator 356,021. Host: each scaled-present case drawn as grids of 14 and 5 pixels (the triangles inside the rectangle and covering it exactly, each vertex's texture coordinates right, pixels as the strip's).
+
 ## 0.46: `*V3DRender counters` takes 32 events; what the QPU counters count (28 November 2026)
 
 - **Fixed:** `*V3DRender counters` took at most 6 events ("Invalid number of parameters" above that), because the command table still allowed 7 words. It now allows 33 (the word `counters` and 32 events). 0 A.D. found it. Reason 7 was never affected.
