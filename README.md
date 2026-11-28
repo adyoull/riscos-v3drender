@@ -32,6 +32,15 @@ RISC OS 5:
   buffers or the program's own memory (151 MB/s from ordinary buffers).
 - It works alongside ReelHWAccel: Reel decodes on the VideoCore while
   V3DRender is loaded, because V3DRender keeps its memory above 1 GB.
+- Scaled GPU windows (0.38): a frame shown larger or smaller in the same
+  step that puts it on the screen, 800x500 to 1600x1000 in about 3.5 ms.
+  0 A.D. runs full screen at 1920x1200 through it.
+- Memory taken on first use, not at start-up (0.35: this fixed start-up
+  errors on a 4 GB CM4), in a buffer area that grows to 1 GB in pieces
+  as games need it (0.39, 0.43).
+- Statistics and the GPU's performance counters for RISC3D's
+  !RISC3DStats (0.44 to 0.46); `*V3DRender counters` from the command
+  line. The Pi 4's shading rate measured with them (0.47).
 
 The SWI chunk (&5AFC0) and error block (&823E00) are allocated by RISC OS
 Open (since 0.16; earlier versions used provisional &C3D40 and &81D340).
