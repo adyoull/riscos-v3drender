@@ -150,8 +150,9 @@ v3d_close (struct v3d_dev *v3d, int f)
   if (!v3d_internal_file (v3d, f) && v3d->present.file >= 0 && !v3d_programs_open (v3d))
     v3d_present_stop (v3d);
   /* (0.25) the last program gone: its pooled pages back to RISC OS
-     (BOs its jobs still hold go back as the jobs are released) */
-  v3d_pool_trim (v3d, v3d_programs_open (v3d) ? v3d->pool_max : 0);
+     (BOs its jobs still hold go back as the jobs are released);
+     (0.48) kept, up to pool_max, for the next program */
+  v3d_pool_trim (v3d, v3d->pool_max);
   if (!v3d_programs_open (v3d))
     v3d_area_shrink (v3d);		/* (0.39) and the area's empty segments */
 }
@@ -883,6 +884,13 @@ v3d_ioctl (struct v3d_dev *v3d, int f, uint32_t request, void *arg)
 {
   if (!v3d_file_valid (v3d, f))
     return -V3D_EINVAL;
+  if (!v3d_internal_file (v3d, f))
+    {
+      /* (0.48) the reserve waits for a quiet moment, and for a program:
+	 never at start-up (0.35's CM4 errors were claims at start-up) */
+      v3d->last_call_cs = plat_time_cs ();
+      v3d->program_seen = 1;
+    }
   uint32_t usize = _IOC_SIZE (request), dir = _IOC_DIR (request);
   uint32_t type = _IOC_TYPE (request), nr = _IOC_NR (request);
   union v3d_args a;

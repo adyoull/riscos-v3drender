@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 47		/* 0.47 */
+#define VERSION 48		/* 0.48 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -50,6 +50,8 @@
 #define OS_ClaimDeviceVector	0x4B
 #define OS_ReleaseDeviceVector	0x4C
 #define OS_AddCallBack		0x54
+#define OS_CallEvery		0x3C	/* (0.48) */
+#define OS_RemoveTickerEvent	0x3D
 #define OS_RemoveCallBack	0x5F
 #define Wimp_ReadSysInfo	0x400F2
 #define OS_SWINumberFromString	0x39
@@ -203,6 +205,12 @@ pi4_trace (const char *what, uint32_t a, uint32_t b)
    when RISC OS next leaves SVC mode */
 extern void callback_entry (void);
 static int callback_pending;
+/* (0.48) the reserve: a ticker every 5 cs asks for a callback when a
+   chunk of pages is due to be claimed ahead (v3d_pool_ahead_due: no
+   program has called for a while); the callback claims it */
+extern void tick_entry (void);
+static int ticker_on;
+static volatile int ahead_due;
 
 void
 callback_c (void)
@@ -222,7 +230,25 @@ callback_c (void)
       log_text (buf);
     }
   if (dev && inited && !dev->no_page_ops)
-    v3d_service (dev);
+    {
+      v3d_service (dev);
+      if (ahead_due)
+	{
+	  ahead_due = 0;
+	  v3d_pool_ahead (dev);		/* (0.48) */
+	}
+    }
+}
+
+/* (0.48) the ticker (from tick_entry: SVC mode, interrupts off) */
+void
+tick_c (void)
+{
+  if (!dev || !inited || callback_pending || ahead_due || !v3d_pool_ahead_due (dev))
+    return;
+  regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
+  if (!swix_regs (OS_AddCallBack, &r))
+    callback_pending = 1, ahead_due = 1;
 }
 
 void
@@ -1232,6 +1258,12 @@ mod_final (int fatal)
   pi4_poll = 0;
   deregister_risc3d ();
   twod_final ();			/* (0.17) GraphicsV released first */
+  if (ticker_on)
+    {
+      regs t = {{ (unsigned) tick_entry, (unsigned) private_word }};
+      swix_regs (OS_RemoveTickerEvent, &t);
+      ticker_on = 0;
+    }
   if (callback_pending)
     {
       regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
@@ -1563,6 +1595,19 @@ gpu_up (void)
   oserror *e = pi4_memory (dev);
   if (e)
     goto fail;
+  /* (0.48) how much is kept and claimed ahead, by the RAM: on a Pi
+     with more than 1.5 GB, 32 MB of each (Strada's first page load
+     makes about 30 MB of buffers); else 16 kept, 8 ahead. Set before
+     v3d_init (which takes the core's defaults where these are 0), and
+     not if *V3DRender pool has set them */
+  if (!dev->pool_max)
+    {
+      regs m = {{ 8 | 1 << 8 }};		/* OS_Memory 8: DRAM pages */
+      int big = !swix_regs (OS_Memory, &m) && (m.r[1] >> 8) > 1536;
+      dev->pool_max = big ? 32 * 256 : V3D_POOL_DEFAULT;
+      if (!dev->pool_reserve)
+	dev->pool_reserve = big ? 32 * 256 : V3D_RESERVE_DEFAULT;
+    }
   step ("6 init");
   if (v3d_init (dev))
     {
@@ -1570,6 +1615,11 @@ gpu_up (void)
       goto fail;
     }
   inited = 1;
+  if (!ticker_on)
+    {
+      regs t = {{ 4, (unsigned) tick_entry, (unsigned) private_word }};	/* every 5 cs */
+      ticker_on = !swix_regs (OS_CallEvery, &t);
+    }
   if (no_irq)
     {
       step ("7 interrupt not claimed (NoIRQ): waits poll the GPU");
@@ -1768,6 +1818,24 @@ mod_command (int index, const char *tail, int argc)
 	  if (mb > most)
 	    mb = most;
 	  dev->pool_max = mb * 256;
+	  /* (0.48) *V3DRender pool <MB> reserve <MB>: how much of it is
+	     claimed ahead (no more than the pool; 0: none) */
+	  while (*tail >= '0' && *tail <= '9')
+	    tail++;
+	  while (*tail == ' ')
+	    tail++;
+	  if ((tail[0] | 32) == 'r')
+	    {
+	      while (*tail > ' ')
+		tail++;
+	      while (*tail == ' ')
+		tail++;
+	      if (*tail < '0' || *tail > '9')
+		return ERR (err_syntax);
+	      dev->pool_reserve = parse_dec (tail) * 256;
+	      if (!dev->pool_reserve)
+		dev->pool_reserve = V3D_RESERVE_NONE;	/* (0 means the default) */
+	    }
 	  v3d_pool_trim (dev, dev->pool_max);
 	  return 0;
 	}
@@ -1839,6 +1907,16 @@ mod_command (int index, const char *tail, int argc)
 	      while (*tail == ' ')
 		tail++;
 	      pi4_claim_small = (tail[1] | 32) == 'n';
+	    }
+	  else if ((tail[0] | 32) == 'f')
+	    {
+	      /* (0.48) *V3DRender claim free on|off: the FreeOnly option
+		 while running, to compare the claims' cost */
+	      while (*tail > ' ')
+		tail++;
+	      while (*tail == ' ')
+		tail++;
+	      pi4_free_only = (tail[1] | 32) == 'n';
 	    }
 	  else
 	    return ERR (err_syntax);
@@ -2162,7 +2240,12 @@ mod_command (int index, const char *tail, int argc)
   write_dec (dev->pool_pages * 4);
   write0 (" (up to ");
   write_dec (dev->pool_max * 4);
-  write0 (", while a program has the GPU open)");
+  write0 (", kept between programs too); claimed ahead: ");	/* (0.48) */
+  write_dec (dev->pool_reserve == V3D_RESERVE_NONE ? 0
+	     : (dev->pool_reserve < dev->pool_max ? dev->pool_reserve : dev->pool_max) * 4);
+  write0 (" KB, ");
+  write_dec (dev->stats.pages_ahead * 4);
+  write0 (" KB so far");
   newline ();
   /* (0.12) how much of it is above 1 GB, out of the VideoCore's reach */
   uint32_t high, low, big, super;
@@ -2361,6 +2444,7 @@ memory_done:;
       write0 (" given back: below 1 GB); claims of up to ");
       write_dec (pi4_claim_batch);		/* (0.41) */
       write0 (pi4_claim_small ? " pages a call, small on" : " pages a call, small off");
+      write0 (pi4_free_only ? ", free pages only" : "");	/* (0.48) */
       write0 (trace_on ? ", traced" : "");
       newline ();
     }

@@ -1660,6 +1660,42 @@ test_scale_time (void)
   bo_free (&dst);
 }
 
+/* Test 19 (0.48): n buffers of kb KB made one after another, after a
+   quiet wait of wait_cs (pages may be claimed ahead in it): their time,
+   as a program's first buffers (Strada's page load: 124 of about 250 KB).
+   Freed after. */
+static void
+test_creates (unsigned n, unsigned kb, unsigned wait_cs)
+{
+  uint32_t *h = calloc (n ? n : 1, sizeof *h);
+  if (!h)
+    return;
+  struct drm_v3d_get_param gp = { .param = DRM_V3D_PARAM_SUPPORTS_TFU };
+  ioctl_ (DRM_IOCTL_V3D_GET_PARAM, &gp);	/* a call: then quiet */
+  unsigned t = now_cs ();
+  while (now_cs () - t < wait_cs)
+    ;
+  unsigned t0 = now_cs (), made = 0;
+  for (unsigned i = 0; i < n; i++)
+    {
+      struct drm_v3d_create_bo c = { .size = kb * 1024 };
+      if (ioctl_ (DRM_IOCTL_V3D_CREATE_BO, &c))
+	break;
+      h[i] = c.handle, made++;
+    }
+  unsigned took = now_cs () - t0;
+  for (unsigned i = 0; i < made; i++)
+    {
+      struct drm_gem_close g = { .handle = h[i] };
+      ioctl_ (DRM_IOCTL_GEM_CLOSE, &g);
+    }
+  free (h);
+  char what[120];
+  snprintf (what, sizeof what, "%u buffers of %u KB after %u cs quiet: %u cs, %u.%u ms each",
+	    made, kb, wait_cs, took, made ? took * 10 / made : 0, made ? took * 100 / made % 10 : 0);
+  check (made == n, what);
+}
+
 /* Test 16 (0.39): buffers in Mesa's sizes, as David Sharp's BOFrag.
    Mesa asks for many buffers of 2^k + 1 pages (1 MB + 4 KB): 0.13-0.38
    aligned each of 16 pages or more to 16 or 256 pages, so each left a
@@ -1772,7 +1808,7 @@ int
 main (int argc, char **argv)
 {
   int hang = 0, scale = 0, frag = 0;
-  unsigned wide = 0, quads = 0, variant = 0;
+  unsigned wide = 0, quads = 0, variant = 0, creates = 0, ckb = 0, cwait = 0;
   const char *replay = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
@@ -1793,6 +1829,9 @@ main (int argc, char **argv)
       }
     else if (!strcmp (argv[i], "quads") && i + 2 < argc)
       quads = (unsigned) atoi (argv[i + 1]), variant = (unsigned) strtoul (argv[i + 2], 0, 0), i += 2;
+    else if (!strcmp (argv[i], "creates") && i + 3 < argc)	/* (0.48) test 19 alone */
+      creates = (unsigned) atoi (argv[i + 1]), ckb = (unsigned) atoi (argv[i + 2]),
+	cwait = (unsigned) atoi (argv[i + 3]), i += 3;
     else if (!strcmp (argv[i], "frag"))
       frag = 1;				/* (0.39) test 16 only */
     else if (!strcmp (argv[i], "replay") && i + 1 < argc)
@@ -1824,6 +1863,18 @@ main (int argc, char **argv)
   ioctl_ (DRM_IOCTL_SYNCOBJ_CREATE, &sc);
   sync = sc.handle;
 
+  if (creates)
+    {
+      printf ("\n19. Buffers made one after another (0.48)\n");
+      test_creates (creates, ckb, cwait);
+      struct drm_syncobj_destroy sd = { sync, 0 };
+      ioctl_ (DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
+      sys_close (file);
+      printf (fails ? "\n%d failed.\n" : "\nAll passed.\n", fails);
+      if (results)
+	fclose (results);
+      return fails != 0;
+    }
   if (quads)
     {
       printf ("\n18. Quads drawn, for the counters (0.47)\n");

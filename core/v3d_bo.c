@@ -121,6 +121,9 @@ seg_ensure (struct v3d_dev *v3d, uint32_t s)
   return 1;
 }
 
+static int bit (const uint32_t *map, uint32_t p);
+static void unpool (struct v3d_dev *v3d, uint32_t first, uint32_t n);
+
 /* (0.39) segments other than the first, with no page in use or kept,
    back to RISC OS (when no program has the GPU open; the pool is empty
    by then). (0.43) Not the second either: made at first use while the
@@ -136,6 +139,17 @@ v3d_area_shrink (struct v3d_dev *v3d)
       if (!v3d->seg_base[s])
 	continue;
       uint32_t lo = s << v3d->seg_shift, hi = lo + v3d->seg_pages[s], any = 0;
+      /* (0.48) kept pages stay between programs, but not out here: the
+	 pieces after the first two go back as they did */
+      for (uint32_t p = lo; p < hi; p++)
+	if (bit (v3d->page_backed, p) && !bit (v3d->page_map, p))
+	  {
+	    uint32_t k = 1;
+	    while (p + k < hi && bit (v3d->page_backed, p + k) && !bit (v3d->page_map, p + k))
+	      k++;
+	    unpool (v3d, p, k);
+	    p += k - 1;
+	  }
       for (uint32_t w = lo >> 5; w < (hi + 31) >> 5 && !any; w++)
 	any = v3d->page_map[w] | v3d->page_backed[w];
       if (any)
@@ -438,6 +452,52 @@ v3d_pool_trim (struct v3d_dev *v3d, uint32_t keep)
       unpool (v3d, p, n);
       p += n;
     }
+}
+
+/* (0.48) The reserve: pages claimed ahead of the BOs that will want
+   them. Strada's first page load (29 Nov 2026) made 124 BOs at about
+   20 ms each, almost all of it RISC OS handing over named pages (about
+   115 us a page, OS_ChangeDynamicArea a page at a time). Claiming them
+   while no program is calling (the network waits of a page load, the
+   gaps between a game's loads) takes that off the program's time. A
+   chunk at a time, uncached (most BOs are), in the segments made, clear
+   of pooled pages; not inside GraphicsV; after a failure, not again for
+   a second. */
+static int back_pages (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached);
+
+static uint32_t
+ahead_target (struct v3d_dev *v3d)
+{
+  if (v3d->pool_reserve == V3D_RESERVE_NONE)
+    return 0;
+  return v3d->pool_reserve < v3d->pool_max ? v3d->pool_reserve : v3d->pool_max;
+}
+
+int
+v3d_pool_ahead_due (struct v3d_dev *v3d)
+{
+  uint32_t now = plat_time_cs ();
+  return v3d->page_map && v3d->program_seen && !v3d->no_page_ops && v3d->pool_pages < ahead_target (v3d)
+    && now - v3d->last_call_cs >= V3D_AHEAD_IDLE_CS && (int32_t) (now - v3d->ahead_retry_cs) >= 0;
+}
+
+void
+v3d_pool_ahead (struct v3d_dev *v3d)
+{
+  if (!v3d_pool_ahead_due (v3d))
+    return;
+  uint32_t k = ahead_target (v3d) - v3d->pool_pages, first;
+  if (k > V3D_AHEAD_CHUNK)
+    k = V3D_AHEAD_CHUNK;
+  int found = 0;
+  for (uint32_t s = 0; s < nsegs (v3d) && !found; s++)
+    found = seg_made (v3d, s) && find_in (v3d, k, &first, 0, 1, s);
+  if (!found || back_pages (v3d, first, k, 0))
+    {
+      v3d->ahead_retry_cs = plat_time_cs () + 100;
+      return;
+    }
+  v3d->stats.pages_ahead += k;
 }
 
 /* A program other than the desktop's 2D has the GPU open: then freed
@@ -859,8 +919,9 @@ v3d_bo_put (struct v3d_dev *v3d, int bo)
   else
     {
       v3d->pages_used -= b->npages;
-      v3d->pool_pages += b->npages;	/* (0.25) kept, if there's room */
-      if (v3d->pool_pages > v3d->pool_max || !v3d_programs_open (v3d))
+      v3d->pool_pages += b->npages;	/* (0.25) kept, if there's room;
+					   (0.48) programs open or not */
+      if (v3d->pool_pages > v3d->pool_max)
 	{
 	  if (v3d->no_page_ops)
 	    v3d->page_work_due = 1;	/* (0.26) back to RISC OS later */
@@ -895,6 +956,8 @@ v3d_bo_init (struct v3d_dev *v3d)
   v3d->pool_pages = 0;
   if (!v3d->pool_max)
     v3d->pool_max = V3D_POOL_DEFAULT;
+  if (!v3d->pool_reserve)
+    v3d->pool_reserve = V3D_RESERVE_DEFAULT;
   mark (v3d, 0, 1, 1);			/* address 0 is never given out */
   return 0;
 }

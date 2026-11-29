@@ -182,7 +182,8 @@ struct v3d_stats
      back */
   uint32_t overflow_late, segs_grown, segs_shrunk, segs_failed;	/* (0.43) was pad3 */
   /* (0.40) cleans and invalidates not done, as promised at an import */
-  uint32_t cache_skipped, pad4;
+  uint32_t cache_skipped;
+  uint32_t pages_ahead;			/* (0.48) was pad4: claimed ahead, for the reserve */
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -246,6 +247,12 @@ struct v3d_dev
      OS_Memory call */
   uint32_t *page_backed, *page_backed_cached;
   uint32_t pool_pages, pool_max;
+  /* (0.48) kept pages stay between programs (up to pool_max), and
+     pool_reserve of them are claimed ahead, a chunk at a time, while
+     no program has called for a while (v3d_pool_ahead, from the
+     platform's ticker); last_call_cs is when one last did */
+  uint32_t pool_reserve, last_call_cs, ahead_retry_cs;
+  int program_seen;			/* (0.48) none ahead until a program has used the GPU */
   /* (0.26) set by the platform while it is inside a call where RISC OS
      memory mustn't be claimed or given back (GraphicsV: each claim or
      release tells the Wimp memory moved, in the middle of its redraw;
@@ -496,6 +503,8 @@ void v3d_bo_put (struct v3d_dev *v3d, int bo);	/* not with interrupts off */
 /* (0.25) the page pool's pages back to RISC OS, down to `keep` */
 void v3d_pool_trim (struct v3d_dev *v3d, uint32_t keep);
 int v3d_programs_open (struct v3d_dev *v3d);
+int v3d_pool_ahead_due (struct v3d_dev *v3d);
+void v3d_pool_ahead (struct v3d_dev *v3d);
 /* (0.30) a free BO slot or a file's free handle, growing the table if
    need be (0 if none can be had); and a refusal counted and logged */
 int v3d_bo_slot (struct v3d_dev *v3d);
@@ -503,6 +512,10 @@ uint32_t v3d_handle_slot (struct v3d_dev *v3d, int file);
 enum { V3D_REFUSED_HANDLES, V3D_REFUSED_TABLE, V3D_REFUSED_SPACE, V3D_REFUSED_MEMORY };
 void v3d_bo_refused (struct v3d_dev *v3d, int why, uint64_t bytes);	/* other than the desktop's 2D */
 #define V3D_POOL_DEFAULT 4096u		/* pages: 16 MB */
+#define V3D_RESERVE_DEFAULT 2048u	/* (0.48) pages claimed ahead: 8 MB */
+#define V3D_RESERVE_NONE 0xFFFFFFFFu	/* (*V3DRender pool <MB> reserve 0) */
+#define V3D_AHEAD_CHUNK 64u		/* (0.48) pages a chunk (about 7 ms of claims) */
+#define V3D_AHEAD_IDLE_CS 5u		/* (0.48) no call for this long: claim a chunk */
 int v3d_bo_init (struct v3d_dev *v3d);
 void v3d_bo_fini (struct v3d_dev *v3d);
 static inline uint32_t v3d_bo_offset (struct v3d_dev *v3d, int bo)

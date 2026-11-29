@@ -1377,14 +1377,19 @@ test_025_pool (void)
   CHECK (ioctl_ (f, DRM_IOCTL_V3D_CREATE_BO, &nope) == -V3D_ENOMEM);
   CHECK (dev->pool_pages == 0 && pages_claimed () == base + 300);
   claim_fails = 0;
-  /* with only the desktop's 2D open, nothing is kept */
+  /* (0.48) the last program gone, its pages are kept for the next
+     (up to pool_max); *V3DRender pool 0 gives them back */
   CHECK (gem_close (f, big2) == 0 && dev->pool_pages == 300);
   int f2 = v3d_open (dev, 6);
   dev->twod.file = f2;
   v3d_close (dev, f);				/* the last program */
+  CHECK (dev->pool_pages == 300 && pages_claimed () == base + 300);
+  dev->pool_max = 0;
+  v3d_pool_trim (dev, 0);
   CHECK (dev->pool_pages == 0 && pages_claimed () == base);
   uint32_t t = bo_new (f2, 4096, 0);
   CHECK (gem_close (f2, t) == 0 && dev->pool_pages == 0);
+  dev->pool_max = V3D_POOL_DEFAULT;
   dev->twod.file = -1;
   v3d_close (dev, f2);
   CHECK (dev->stats.bo_creates >= 10 && dev->stats.create_ns >= dev->stats.zero_ns);
@@ -1444,16 +1449,20 @@ test_026_no_page_ops (void)
   v3d_bo_put (dev, ob);			/* the one taken out above */
   CHECK (gem_close (f, k) == 0 && gem_close (f, im.handle) == 0);
   dev->pool_max = V3D_POOL_DEFAULT;
-  /* the last program closing inside: its pages stay until outside */
+  /* the last program closing inside, with nothing to be kept (0.48:
+     pool 0; kept pages stay between programs otherwise): its pages
+     stay until outside */
   uint32_t c = bo_new (f, 5 * 4096, 0);
   CHECK (gem_close (f, c) == 0 && dev->pool_pages >= 5);
   dev->no_page_ops = 1;
   r0 = releases;
+  dev->pool_max = 0;
   v3d_close (dev, f);
   CHECK (releases == r0 && dev->pool_pages >= 5 && dev->page_work_due);
   dev->no_page_ops = 0;
   v3d_service (dev);
   CHECK (dev->pool_pages == 0 && !dev->page_work_due && releases > r0);
+  dev->pool_max = V3D_POOL_DEFAULT;
   /* GFXH-1897: the clean waits for a pending L2T flush first */
   l2t_pending = 5;
   int lg = logs;
@@ -1464,6 +1473,87 @@ test_026_no_page_ops (void)
 
 /* (0.30) BO and handle tables grow past their first 1024; refused
    CREATE_BOs are counted by reason */
+/* (0.48) pages claimed ahead while no program calls, kept between
+   programs */
+static void
+test_048_reserve (void)
+{
+  setup (42);
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  CHECK (dev->pool_reserve == V3D_RESERVE_DEFAULT);
+  now_cs = 1000;
+  CHECK (!v3d_pool_ahead_due (dev));		/* no program has used the GPU */
+  v3d_pool_ahead (dev);
+  CHECK (dev->pool_pages == 0 && dev->stats.pages_ahead == 0);
+  int f = v3d_open (dev, 5);
+  struct drm_v3d_get_param gp = { .param = DRM_V3D_PARAM_SUPPORTS_TFU };
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0);
+  CHECK (dev->program_seen && dev->last_call_cs == 1000 && !v3d_pool_ahead_due (dev));
+  now_cs += V3D_AHEAD_IDLE_CS - 1;
+  CHECK (!v3d_pool_ahead_due (dev));		/* not quiet for long enough */
+  now_cs++;
+  CHECK (v3d_pool_ahead_due (dev));
+  int base = pages_claimed (), c0 = claims;
+  uint32_t used0 = dev->pages_used;
+  v3d_pool_ahead (dev);				/* a chunk */
+  CHECK (dev->pool_pages == V3D_AHEAD_CHUNK && dev->stats.pages_ahead == V3D_AHEAD_CHUNK);
+  CHECK (pages_claimed () == base + (int) V3D_AHEAD_CHUNK && dev->pages_used == used0);	/* pooled, not used */
+  dev->no_page_ops = 1;				/* not inside GraphicsV */
+  CHECK (!v3d_pool_ahead_due (dev));
+  dev->no_page_ops = 0;
+  unsigned chunks = 1;
+  while (v3d_pool_ahead_due (dev) && chunks < 1000)
+    v3d_pool_ahead (dev), chunks++;
+  CHECK (dev->pool_pages == V3D_RESERVE_DEFAULT && chunks == V3D_RESERVE_DEFAULT / V3D_AHEAD_CHUNK);
+  CHECK (!v3d_pool_ahead_due (dev));		/* full */
+  /* a buffer now takes them: nothing claimed */
+  c0 = claims;
+  uint32_t claimed0 = dev->stats.pages_claimed;
+  uint32_t h = bo_new (f, 61 * 4096, 0);	/* Strada's average */
+  CHECK (h && claims == c0 && dev->stats.pages_claimed == claimed0);
+  CHECK (dev->pool_pages == V3D_RESERVE_DEFAULT - 61);
+  /* topped up again, at the next quiet moment */
+  CHECK (!v3d_pool_ahead_due (dev));		/* (just called) */
+  now_cs += V3D_AHEAD_IDLE_CS;
+  CHECK (v3d_pool_ahead_due (dev));
+  v3d_pool_ahead (dev);
+  CHECK (dev->pool_pages == V3D_RESERVE_DEFAULT);	/* just the 61 */
+  /* a failed claim: not again for a second */
+  CHECK (gem_close (f, h) == 0);
+  dev->pool_reserve = V3D_RESERVE_DEFAULT + 128;
+  now_cs += V3D_AHEAD_IDLE_CS;
+  claim_fails = 1;
+  v3d_pool_ahead (dev);
+  CHECK (dev->pool_pages == V3D_RESERVE_DEFAULT + 61 && !v3d_pool_ahead_due (dev));
+  now_cs += 99;
+  CHECK (!v3d_pool_ahead_due (dev));
+  now_cs += 1;
+  CHECK (v3d_pool_ahead_due (dev));
+  claim_fails = 0;
+  /* the last program closing: kept for the next, up to pool_max */
+  v3d_close (dev, f);
+  CHECK (dev->pool_pages == V3D_RESERVE_DEFAULT + 61);
+  int f3 = v3d_open (dev, 7);
+  c0 = claims;
+  h = bo_new (f3, 1024 * 4096, 0);		/* the next program's first buffer */
+  CHECK (h && claims == c0);
+  CHECK (gem_close (f3, h) == 0);
+  /* none ahead when asked for none; never more than the pool */
+  dev->pool_reserve = V3D_RESERVE_NONE;
+  dev->pool_max = 3000;			/* (the test's area is 16 MB) */
+  v3d_pool_trim (dev, 0);
+  now_cs += 1000;
+  CHECK (!v3d_pool_ahead_due (dev));
+  dev->pool_reserve = 1u << 20;
+  CHECK (v3d_pool_ahead_due (dev));
+  while (v3d_pool_ahead_due (dev))
+    v3d_pool_ahead (dev);
+  CHECK (dev->pool_pages == dev->pool_max);
+  v3d_close (dev, f3);
+  printf ("  reserve: %u pages claimed ahead in %u chunks\n", dev->stats.pages_ahead, chunks);
+  teardown ();				/* and every page given back */
+}
+
 static void
 test_030_tables (void)
 {
@@ -2982,6 +3072,7 @@ main (void)
   test_many ();
   test_025_pool ();
   test_026_no_page_ops ();
+  test_048_reserve ();
   test_030_tables ();
   test_031_present ();
   test_038_scale ();

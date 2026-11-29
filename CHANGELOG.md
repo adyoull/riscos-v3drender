@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.48: buffers' pages claimed ahead and kept between programs (29 November 2026)
+
+- **Why:** Strada's first page load (29 Nov) made 124 buffers at about 20 ms each, 3.1 s of the web task. `*V3DRender` on the Pi put almost all of it in claiming pages from RISC OS (10.4 ms of an average 10.6, about 115 µs a page). Zeroing (0.1 ms) and V3DRender's own work are tiny.
+- **Pages claimed ahead:** a ticker every 5 cs (`OS_CallEvery`) checks whether no program has called V3DRender for 5 cs. If so, a callback claims a chunk of 64 pages (about 4–7 ms), until the reserve is full: 32 MB on a Pi with more than 1.5 GB of RAM, 8 MB on smaller ones.
+  - It starts only after a program has used the GPU (never at start-up: 0.35's CM4 errors were claims at start-up).
+  - It isn't run inside GraphicsV.
+  - After a failed claim it waits a second before trying again.
+  - The ticker's entry keeps SVC's r14 and SPSR, as the interrupt's does (0.34), whichever mode the kernel calls it in.
+- **Kept between programs:** freed buffers' pages are now kept (up to the pool's size: 32 MB with more than 1.5 GB of RAM, else 16) when the last program closes, ready for the next. Pieces of the area after the first two still go back.
+- **Measured on the owner's Pi** (`V3DJob creates 124 248 <quiet cs>`, the size of Strada's first load), per buffer:
+  - nothing ahead (as 0.47): 3.8 ms
+  - FreeOnly: 3.7 ms
+  - 8 MB ahead: 2.9 ms
+  - 32 MB ahead: 0.0 ms
+  - the next program, with the last one's pages kept: 0.1 ms
+
+  (Strada's 20 ms a buffer was under the browser's load. On a quiet desktop, claims cost about 60 µs a page.)
+- **Commands:**
+  - `*V3DRender pool <MB> [reserve <MB>]` sets both (reserve 0: none).
+  - `*V3DRender claim free on|off` switches the FreeOnly option while running.
+  - The status shows the reserve and how much has been claimed ahead.
+- **Stats:** `pages_ahead` (was `pad4`).
+- **Kit 50:** `V3DJob creates <n> <KB> <quiet cs>` (test 19).
+- **Tests:**
+  - Host `test_048_reserve`: nothing before a program, a quiet wait, chunks up to the reserve, buffers then made with no claim, a failure's second's wait, kept after the last program, none when asked, never more than the pool, every page given back at the end.
+  - Emulator `test_048_ahead`: the ticker from first use (called in IRQ mode, every register and SVC's r14 kept), a callback per chunk, the commands, the defaults on 2 GB and 1 GB, the ticker removed at the end. The 0.25, 0.26 and 0.40 expectations are updated for kept pages (0.26's deferred give-back now runs with `pool 0`).
+  - Totals: host 5,585; emulator 377,515 in the full run, whose only 3 failures were 0.26's expectations, since fixed (its suite: 11,825, 0 failed).
+
 ## 0.47: the GPU's quad rate measured; the QPU counters' ceiling corrected to 2 × cycles (28 November 2026)
 
 - **Correction to 0.46:** the QPU counters' ceiling is **2 × the cycle count, not 8 ×**. A QPU issues one 16-lane instruction every 4 cycles (it is 4 lanes wide; the Pi 4's GPU is 8 QPUs × 4 lanes × 2 operations × 500 MHz = 32 GFLOPS). Measured on the owner's Pi: compute threads with 200 or 400 extra no-ops, 15 workgroups a supergroup (all QPUs busy), cost 0.53 GPU cycles an extra instruction (1.87 instructions a cycle across the GPU). With 1 workgroup a supergroup (one QPU at a time) they cost 4.0 cycles each. 16 still counts one per instruction issued (0.46's finding).

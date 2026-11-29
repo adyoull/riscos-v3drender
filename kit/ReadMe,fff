@@ -1,3 +1,10 @@
+V3DRender 0.48: kit 50
+======================
+Same tests as kit 49; Check, Scale and BOFrag load 0.48. New:
+V3DJob creates <n> <KB> <quiet cs> makes n buffers one after another
+after that long without a call (pages are claimed ahead meanwhile),
+and gives the time each.
+
 V3DRender 0.47: kit 49
 ======================
 Same tests as kit 48; Check, Scale and BOFrag load 0.47. New:

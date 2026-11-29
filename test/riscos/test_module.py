@@ -178,6 +178,33 @@ class Pi4(Machine):
         check(uc.reg_read(UC_ARM_REG_SP) == saved_svc_sp, "(0.34) SVC's stack balanced")
         uc.reg_write(UC_ARM_REG_SP, saved_svc_sp)
 
+    def tick(self):
+        """(0.48) the OS_CallEvery routines, called as the kernel's
+        ticker would be: in IRQ mode here (the harder case), every
+        register kept, SVC's r14 kept for the code it interrupted"""
+        uc = self.uc
+        for (every, entry, r12) in list(getattr(self, "tickers", [])):
+            uc.reg_write(UC_ARM_REG_CPSR, 0x93)
+            saved_svc_sp = uc.reg_read(UC_ARM_REG_SP)
+            uc.reg_write(UC_ARM_REG_LR, 0xDEADBEE4)
+            uc.reg_write(UC_ARM_REG_CPSR, 0x92)
+            uc.reg_write(UC_ARM_REG_SP, IRQ_STACK + 0xFFF4)
+            for i, reg in enumerate(REGS[:12]):
+                uc.reg_write(reg, 0x66660000 + i)
+            uc.reg_write(REGS[12], r12)
+            uc.reg_write(UC_ARM_REG_LR, RETURN)
+            self.fault = None
+            uc.emu_start(entry, RETURN, count=2_000_000)
+            if self.fault:
+                raise EmuError(self.fault)
+            check(uc.reg_read(UC_ARM_REG_PC) == RETURN and uc.reg_read(UC_ARM_REG_SP) == IRQ_STACK + 0xFFF4
+                  and uc.reg_read(UC_ARM_REG_CPSR) & 0x1F == 0x12
+                  and all(uc.reg_read(reg) == 0x66660000 + i for i, reg in enumerate(REGS[:12]))
+                  and uc.reg_read(REGS[12]) == r12, "(0.48) the ticker returns as it came, every register kept")
+            uc.reg_write(UC_ARM_REG_CPSR, 0x93)
+            check(uc.reg_read(UC_ARM_REG_LR) == 0xDEADBEE4 and uc.reg_read(UC_ARM_REG_SP) == saved_svc_sp,
+                  "(0.48) SVC's r14 and stack kept through the ticker")
+
     # -- the OS
     def swi(self, number):
         uc = self.uc
@@ -272,7 +299,7 @@ class Pi4(Machine):
             self.ftypes[self.cstr(r[1])] = r[2]
             return
         if base == 0x68 and (r[0] & 0xFF) == 8:   # (0.27) OS_Memory 8: DRAM
-            out(1, 2048 * 256)                    # 2 GB of 4 KB pages
+            out(1, getattr(self, "dram_mb", 2048) * 256)   # 2 GB of 4 KB pages (or dram_mb)
             out(2, 4096)
             return
         if base == 0x68:                          # OS_Memory
@@ -328,6 +355,12 @@ class Pi4(Machine):
                         out(1, pa >> 32)
                         return
                 return self._fail(number, 0xFC, "bad address")
+        if base == 0x3C:                          # (0.48) OS_CallEvery
+            self.tickers = getattr(self, "tickers", []) + [(r[0] + 1, r[1], r[2])]
+            return
+        if base == 0x3D:                          # (0.48) OS_RemoveTickerEvent
+            self.tickers = [t for t in getattr(self, "tickers", []) if (t[1], t[2]) != (r[0], r[1])]
+            return
         if base == 0x54:                          # (0.26) OS_AddCallBack
             self.callbacks = getattr(self, "callbacks", []) + [(r[0], r[1])]
             self.callbacks_added = getattr(self, "callbacks_added", 0) + 1
@@ -578,7 +611,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 47 and out[8] != 0, "version 0.47, statistics in r8")
+    check(out[0] == 48 and out[8] != 0, "version 0.48, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -791,6 +824,8 @@ def main():
     check(not bo_area.get("any_idx"), "none was left to the kernel (0.40: its low pages given back)")
     mod.command("V3DRender", "claim small on", 3)   # (0.41: off by default)
     m.kernel_high = True                            # (0.40) the kernel's pages above 1 GB
+    mod.command("V3DRender", "pool 0", 2)           # (0.48: kept pages from before would serve it)
+    mod.command("V3DRender", "pool 16", 2)
     ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 8192, 0, 0, 0))
     qh, qoff = struct.unpack("<IIII", b)[2], struct.unpack("<IIII", b)[3]
     qpas = [bo_area["claimed"][bo_area["mapped"][(qoff >> 12) + i]] for i in range(2)]
@@ -1032,8 +1067,8 @@ def main():
     check(e is None, "V3DRender_Close")
     m.output = ""
     mod.command("V3DRender")
-    check("kept for reuse (KB): 0 (up to 16384," in m.output,
-          "(0.25) the last program closed: nothing kept (%s)"
+    check("kept for reuse (KB): 0 (up to " not in m.output and "kept between programs too" in m.output,
+          "(0.48) the last program closed: its pages kept for the next (%s)"
           % [l for l in m.output.splitlines() if "kept" in l])
     err = mod.command("V3DRender", "pool 4", 1)
     m.output = ""
@@ -1398,6 +1433,7 @@ def test_2d(data):
                       0x3000, 0x8000, A2 + 0x100, 1, 0, 0, 0, 0)
     ret2, _ = pio(R["IOCTL_SUBMIT_CL"], cl2)
     ret3, _ = pio(R["IOCTL_GEM_CLOSE"], struct.pack("<II", h2, 0))
+    mod.command("V3DRender", "pool 0", 2)             # (0.48: else kept for the next program)
     mod.swi(2, {0: pf2})                              # the program closes; its job runs on
     m.finish(R["INT_FLDONE"])
     m.finish(R["INT_FRDONE"])                         # ...and finishes
@@ -1418,6 +1454,7 @@ def test_2d(data):
     check(run_callbacks(m) == 1 and (off2 >> 12) not in bo_area["mapped"]
           and bo_area.get("releases", 0) > rel0,
           "(0.26) the callback gives the pages back")
+    mod.command("V3DRender", "pool 32", 2)
     m.output = ""
     mod.command("V3DRender")
     check("1 a program using the GPU" in m.output, "*V3DRender counts it")
@@ -2115,6 +2152,99 @@ def test_041_claims(data):
           "(0.41) trace off: no more claim lines")
 
 
+def test_048_ahead(data):
+    """(0.48) pages claimed ahead, from a ticker and a callback, while no
+    program is calling; kept between programs; *V3DRender pool <MB>
+    reserve <MB>; claim free on|off"""
+    m = Pi4()
+    mod = Module(m, data, 0x20010000)
+    check(initialise(mod, "NoWFI") is None, "(0.48) loads")
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    check(len(getattr(m, "tickers", [])) == 1 and m.tickers[0][0] == 5, "(0.48) a ticker every 5 cs from first use")
+    A = SCRATCH + 0x8000
+
+    def ioctl(req, payload):
+        m.uc.mem_write(A, payload)
+        out, e = mod.swi(3, {0: f, 1: req, 2: A})
+        res = out[0] - (1 << 32) if out[0] & 0x80000000 else out[0]
+        return res, bytes(m.uc.mem_read(A, len(payload)))
+
+    def status():
+        m.output = ""
+        mod.command("V3DRender")
+        return m.output
+
+    def ahead_kb():
+        s = status()
+        i = s.find("claimed ahead: ")
+        return s[i:s.find("\n", i)].strip() if i >= 0 else ""
+
+    # (0.48) 32 MB kept and ahead with more than 1.5 GB of RAM; 16 and 8 below
+    s0 = status()
+    target = 32768 if "up to 32768, kept" in s0 else 8192
+    check(("up to 32768, kept" in s0 and "claimed ahead: 32768 KB" in s0)
+          or ("up to 16384, kept" in s0 and "claimed ahead: 8192 KB" in s0),
+          "(0.48) the defaults by RAM: %s" % [l for l in s0.splitlines() if "kept" in l])
+    m.callbacks = []
+    m.tick()
+    check(not m.callbacks, "(0.48) nothing ahead before a program has called")
+    ret, _ = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 4096, 0, 0, 0))
+    check(ret == 0, "(0.48) a program calls")
+    m.tick()
+    check(not m.callbacks, "(0.48) not while it's just called")
+    m.time += 10
+    claims0 = sum(len(a.get("claimed", {})) for a in m.areas.values())
+    m.tick()
+    check(len(m.callbacks) == 1, "(0.48) quiet for 5 cs: the ticker asks for a callback")
+    m.tick()
+    check(len(m.callbacks) == 1, "(0.48) and only once while it's pending")
+    run_callbacks(m)
+    check(ahead_kb().endswith(" KB, 256 KB so far") and ahead_kb().startswith("claimed ahead: " + str(target) + " KB"),
+          "(0.48) the callback claimed a chunk ahead: %s" % ahead_kb())
+    for _ in range(3):
+        m.time += 10
+        m.tick()
+        run_callbacks(m)
+    check(ahead_kb().endswith(" KB, 1024 KB so far"), "(0.48) a chunk a quiet moment: %s" % ahead_kb())
+    claimed = sum(len(a.get("claimed", {})) for a in m.areas.values())
+    m.claim_calls = []
+    ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 61 * 4096, 0, 0, 0))
+    check(ret == 0 and not m.claim_calls, "(0.48) the next buffer takes pages claimed ahead: no claim (%s)" % m.claim_calls)
+    check("kept between programs too" in status(), "(0.48) *V3DRender says pages are kept between programs")
+    check(mod.command("V3DRender", "pool 16 reserve 0", 4) is None, "(0.48) *V3DRender pool 16 reserve 0")
+    m.time += 10
+    m.callbacks = []
+    m.tick()
+    check(not m.callbacks and "claimed ahead: 0 KB" in ahead_kb(), "(0.48) then none ahead: %s" % ahead_kb())
+    check(mod.command("V3DRender", "pool 16 reserve 4", 4) is None, "(0.48) *V3DRender pool 16 reserve 4")
+    check("claimed ahead: 4096 KB" in ahead_kb(), "(0.48) and back: %s" % ahead_kb())
+    check(mod.command("V3DRender", "pool 16 reserve", 3) is not None, "(0.48) reserve with no size: refused")
+    check(mod.command("V3DRender", "claim free on", 3) is None and "free pages only" in status(),
+          "(0.48) *V3DRender claim free on")
+    mod.command("V3DRender", "claim free off", 3)
+    check("free pages only" not in status(), "(0.48) claim free off")
+    # the last program gone: its pages kept for the next
+    mod.swi(2, {0: f})
+    s = status()
+    i = s.find("kept for reuse (KB): ")
+    kept = int(s[i + 21:].split()[0]) if i >= 0 else 0
+    check(kept > 0, "(0.48) the last program closed: its pages kept (%d KB)" % kept)
+    check(mod.finalise() is None and not getattr(m, "tickers", []), "(0.48) the ticker removed at the end")
+    # a 1 GB Pi: 16 MB kept, 8 ahead
+    m = Pi4()
+    m.dram_mb = 1024
+    mod = Module(m, data, 0x20010000)
+    check(initialise(mod, "NoWFI") is None, "(0.48) loads (1 GB)")
+    out, e = mod.swi(1, {0: 0})
+    m.output = ""
+    mod.command("V3DRender")
+    check("up to 16384, kept" in m.output and "claimed ahead: 8192 KB" in m.output,
+          "(0.48) 1 GB of RAM: 16 MB kept, 8 ahead: %s" % [l for l in m.output.splitlines() if "kept" in l])
+    mod.swi(2, {0: out[0]})
+    mod.finalise()
+
+
 def test_027_log_and_options(data):
     """(0.27) the start-up log and the diagnostic load options"""
     # every step in the log, appended, as text
@@ -2132,7 +2262,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.47: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.48: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])
@@ -2260,6 +2390,7 @@ try:
     test_039_grow(open(sys.argv[1], "rb").read())
     test_040_draw(open(sys.argv[1], "rb").read())
     test_041_claims(open(sys.argv[1], "rb").read())
+    test_048_ahead(open(sys.argv[1], "rb").read())
     test_043_area_room(open(sys.argv[1], "rb").read())
 except (EmuError, UcError) as e:
     failures += 1
