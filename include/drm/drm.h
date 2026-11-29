@@ -196,6 +196,27 @@ struct drm_riscos_present
 #define DRM_IOCTL_RISCOS_PRESENT \
   _IOC (_IOC_WRITE, DRM_RISCOS_BASE, 0x04, sizeof (struct drm_riscos_present))
 
+/* (0.49) DRM_IOCTL_RISCOS_RESERVE: the program says how much buffer
+   memory it expects to make (bytes, in all), so V3DRender can have the
+   pages claimed from RISC OS before it asks for them (claiming them as
+   buffers are made costs about 60-115 us a page). Replaces the file's
+   last statement; 0 withdraws it; it ends when the file is closed.
+   V3DRender keeps "bytes less what the file's buffers already hold"
+   claimed ahead (with every other file's, at least its own reserve,
+   and no more than half the buffer area), filling it while no program
+   is calling. DRM_RISCOS_RESERVE_NOW claims it before returning (a
+   program's start is a good time: 64 MB takes about a second).
+   ready_kb (out): the KB claimed ahead now, for anyone. */
+struct drm_riscos_reserve
+{
+  __u64 bytes;
+  __u32 flags;
+  __u32 ready_kb;
+};
+#define DRM_RISCOS_RESERVE_NOW 1u
+#define DRM_IOCTL_RISCOS_RESERVE \
+  _IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_BASE, 0x05, sizeof (struct drm_riscos_reserve))
+
 /* V3DRender's clock for absolute timeouts (drm_syncobj_wait): nanoseconds
    since the machine started, counted as OS_ReadMonotonicTime * 10,000,000.
    INT64_MAX waits for ever. */

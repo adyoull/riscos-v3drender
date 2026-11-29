@@ -124,6 +124,7 @@ v3d_open (struct v3d_dev *v3d, uint32_t owner)
 	  }
 	file->used = 1;
 	file->owner = owner;
+	file->pages = file->reserve = 0;	/* (0.49) */
 	file->nhandles = V3D_FIRST_HANDLES;
 	return f;
       }
@@ -149,10 +150,16 @@ v3d_close (struct v3d_dev *v3d, int f)
      what they use until they finish) */
   if (!v3d_internal_file (v3d, f) && v3d->present.file >= 0 && !v3d_programs_open (v3d))
     v3d_present_stop (v3d);
+  /* (0.49) its BOs that jobs still hold no longer count as its own;
+     its reserve ends */
+  for (uint32_t bo = 0; bo < v3d->nbos; bo++)
+    if (v3d->bos[bo].used && v3d->bos[bo].file == f)
+      v3d->bos[bo].file = -1;
+  v3d->files[f].pages = v3d->files[f].reserve = 0;
   /* (0.25) the last program gone: its pooled pages back to RISC OS
      (BOs its jobs still hold go back as the jobs are released);
      (0.48) kept, up to pool_max, for the next program */
-  v3d_pool_trim (v3d, v3d->pool_max);
+  v3d_pool_trim (v3d, v3d_pool_keep (v3d));
   if (!v3d_programs_open (v3d))
     v3d_area_shrink (v3d);		/* (0.39) and the area's empty segments */
 }
@@ -176,6 +183,7 @@ create_bo (struct v3d_dev *v3d, int f, struct drm_v3d_create_bo *args)
   if (ret)
     return ret;
   v3d->bos[bo].file = (int16_t) f;
+  v3d->files[f].pages += v3d->bos[bo].npages;	/* (0.49) */
   v3d->files[f].handles[h] = (uint16_t) bo;
   args->handle = h;
   args->offset = v3d_bo_offset (v3d, bo);
@@ -876,6 +884,7 @@ union v3d_args
   struct drm_riscos_sync_file sync_file;
   struct drm_riscos_file_stats file_stats;
   struct drm_riscos_present present;
+  struct drm_riscos_reserve reserve;	/* (0.49) */
   uint8_t bytes[160];
 };
 
@@ -947,6 +956,7 @@ v3d_ioctl (struct v3d_dev *v3d, int f, uint32_t request, void *arg)
       case 0x04:
 	ret = v3d_internal_file (v3d, f) ? -V3D_EINVAL : v3d_present (v3d, f, &a.present);
 	break;
+      case 0x05: ret = v3d_reserve (v3d, f, &a.reserve); break;	/* (0.49) */
       }
   /* (0.11) whatever the request, the file's cached and imported BOs that
      jobs have written are invalidated before it returns: a wait that saw

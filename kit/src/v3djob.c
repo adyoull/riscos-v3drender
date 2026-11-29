@@ -1665,13 +1665,25 @@ test_scale_time (void)
    as a program's first buffers (Strada's page load: 124 of about 250 KB).
    Freed after. */
 static void
-test_creates (unsigned n, unsigned kb, unsigned wait_cs)
+test_creates (unsigned n, unsigned kb, unsigned wait_cs, unsigned reserve_mb)
 {
   uint32_t *h = calloc (n ? n : 1, sizeof *h);
   if (!h)
     return;
   struct drm_v3d_get_param gp = { .param = DRM_V3D_PARAM_SUPPORTS_TFU };
   ioctl_ (DRM_IOCTL_V3D_GET_PARAM, &gp);	/* a call: then quiet */
+  if (reserve_mb)
+    {
+      /* (0.49) as a program would at its start: "I'll make this much" */
+      struct drm_riscos_reserve r = { .bytes = (uint64_t) reserve_mb << 20,
+				      .flags = DRM_RISCOS_RESERVE_NOW };
+      unsigned t0 = now_cs ();
+      int e = ioctl_ (DRM_IOCTL_RISCOS_RESERVE, &r);
+      char what[100];
+      snprintf (what, sizeof what, "RESERVE %u MB, now: %u cs, %u KB ready", reserve_mb,
+		now_cs () - t0, r.ready_kb);
+      check (!e, what);
+    }
   unsigned t = now_cs ();
   while (now_cs () - t < wait_cs)
     ;
@@ -1808,7 +1820,7 @@ int
 main (int argc, char **argv)
 {
   int hang = 0, scale = 0, frag = 0;
-  unsigned wide = 0, quads = 0, variant = 0, creates = 0, ckb = 0, cwait = 0;
+  unsigned wide = 0, quads = 0, variant = 0, creates = 0, ckb = 0, cwait = 0, creserve = 0;
   const char *replay = 0;
   for (int i = 1; i < argc; i++)
     if (!strcmp (argv[i], "hang"))
@@ -1831,7 +1843,9 @@ main (int argc, char **argv)
       quads = (unsigned) atoi (argv[i + 1]), variant = (unsigned) strtoul (argv[i + 2], 0, 0), i += 2;
     else if (!strcmp (argv[i], "creates") && i + 3 < argc)	/* (0.48) test 19 alone */
       creates = (unsigned) atoi (argv[i + 1]), ckb = (unsigned) atoi (argv[i + 2]),
-	cwait = (unsigned) atoi (argv[i + 3]), i += 3;
+	cwait = (unsigned) atoi (argv[i + 3]), i += 3,
+	creserve = i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9'
+	  ? (unsigned) atoi (argv[++i]) : 0;	/* (0.49) and a RESERVE first */
     else if (!strcmp (argv[i], "frag"))
       frag = 1;				/* (0.39) test 16 only */
     else if (!strcmp (argv[i], "replay") && i + 1 < argc)
@@ -1866,7 +1880,7 @@ main (int argc, char **argv)
   if (creates)
     {
       printf ("\n19. Buffers made one after another (0.48)\n");
-      test_creates (creates, ckb, cwait);
+      test_creates (creates, ckb, cwait, creserve);
       struct drm_syncobj_destroy sd = { sync, 0 };
       ioctl_ (DRM_IOCTL_SYNCOBJ_DESTROY, &sd);
       sys_close (file);

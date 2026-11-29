@@ -465,13 +465,39 @@ v3d_pool_trim (struct v3d_dev *v3d, uint32_t keep)
    a second. */
 static int back_pages (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached);
 
+/* (0.49) what programs have said they'll make (DRM_IOCTL_RISCOS_RESERVE),
+   less what their buffers already hold, no more than half the area */
 static uint32_t
-ahead_target (struct v3d_dev *v3d)
+asked_ahead (struct v3d_dev *v3d)
 {
-  if (v3d->pool_reserve == V3D_RESERVE_NONE)
-    return 0;
-  return v3d->pool_reserve < v3d->pool_max ? v3d->pool_reserve : v3d->pool_max;
+  uint32_t n = 0;
+  for (int f = 0; f < V3D_MAX_FILES; f++)
+    if (v3d->files[f].used && v3d->files[f].reserve > v3d->files[f].pages)
+      n += v3d->files[f].reserve - v3d->files[f].pages;
+  return n < v3d->area_pages / 2 ? n : v3d->area_pages / 2;
 }
+
+/* pages to have claimed ahead: the reserve setting (no more than the
+   pool), or what programs have asked for, whichever is more */
+uint32_t
+v3d_ahead_target (struct v3d_dev *v3d)
+{
+  uint32_t own = v3d->pool_reserve == V3D_RESERVE_NONE ? 0
+    : v3d->pool_reserve < v3d->pool_max ? v3d->pool_reserve : v3d->pool_max;
+  uint32_t asked = asked_ahead (v3d);
+  return asked > own ? asked : own;
+}
+
+/* (0.49) pages to keep when buffers are freed: the pool's size, or more
+   while programs' reserves want them */
+uint32_t
+v3d_pool_keep (struct v3d_dev *v3d)
+{
+  uint32_t asked = asked_ahead (v3d);
+  return asked > v3d->pool_max ? asked : v3d->pool_max;
+}
+
+#define ahead_target v3d_ahead_target
 
 int
 v3d_pool_ahead_due (struct v3d_dev *v3d)
@@ -498,6 +524,33 @@ v3d_pool_ahead (struct v3d_dev *v3d)
       return;
     }
   v3d->stats.pages_ahead += k;
+}
+
+/* (0.49) DRM_IOCTL_RISCOS_RESERVE */
+int
+v3d_reserve (struct v3d_dev *v3d, int f, struct drm_riscos_reserve *args)
+{
+  if (v3d_internal_file (v3d, f) || (args->flags & ~DRM_RISCOS_RESERVE_NOW))
+    return -V3D_EINVAL;
+  uint64_t pages = (args->bytes + 4095) >> 12;
+  v3d->files[f].reserve = pages > 0xFFFFFFu ? 0xFFFFFFu : (uint32_t) pages;
+  if (args->flags & DRM_RISCOS_RESERVE_NOW)
+    {
+      /* claimed now, a chunk at a time, until there or RISC OS says no */
+      while (v3d->pool_pages < v3d_ahead_target (v3d) && !v3d->no_page_ops)
+	{
+	  uint32_t before = v3d->pool_pages;
+	  v3d->ahead_retry_cs = v3d->last_call_cs = plat_time_cs () - V3D_AHEAD_IDLE_CS;
+	  v3d_pool_ahead (v3d);
+	  if (v3d->pool_pages == before)
+	    break;
+	}
+      v3d->last_call_cs = plat_time_cs ();
+    }
+  else
+    v3d_pool_trim (v3d, v3d_pool_keep (v3d));	/* (a withdrawal) */
+  args->ready_kb = v3d->pool_pages * 4;
+  return 0;
 }
 
 /* A program other than the desktop's 2D has the GPU open: then freed
@@ -919,9 +972,11 @@ v3d_bo_put (struct v3d_dev *v3d, int bo)
   else
     {
       v3d->pages_used -= b->npages;
+      if (b->file >= 0 && b->file < V3D_MAX_FILES && v3d->files[b->file].pages >= b->npages)
+	v3d->files[b->file].pages -= b->npages;	/* (0.49) */
       v3d->pool_pages += b->npages;	/* (0.25) kept, if there's room;
 					   (0.48) programs open or not */
-      if (v3d->pool_pages > v3d->pool_max)
+      if (v3d->pool_pages > v3d_pool_keep (v3d))
 	{
 	  if (v3d->no_page_ops)
 	    v3d->page_work_due = 1;	/* (0.26) back to RISC OS later */
@@ -953,7 +1008,7 @@ v3d_bo_init (struct v3d_dev *v3d)
       v3d->page_map = v3d->page_backed = v3d->page_backed_cached = 0;
       return -V3D_ENOMEM;
     }
-  v3d->pool_pages = 0;
+  v3d->pool_pages = 0;			/* (and v3d_pool_ahead_due needs the area) */
   if (!v3d->pool_max)
     v3d->pool_max = V3D_POOL_DEFAULT;
   if (!v3d->pool_reserve)

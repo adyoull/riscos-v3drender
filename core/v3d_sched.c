@@ -316,7 +316,7 @@ v3d_service (struct v3d_dev *v3d)
   else if (v3d->page_work_due)
     {
       v3d->page_work_due = 0;
-      v3d_pool_trim (v3d, v3d->pool_max);	/* (0.48) kept with no program too */
+      v3d_pool_trim (v3d, v3d_pool_keep (v3d));	/* (0.48) kept with no program too */
     }
 
   /* (0.39) segments emptied by jobs released after the last program

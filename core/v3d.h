@@ -135,6 +135,8 @@ struct v3d_file
   uint64_t busy_ns[V3D_NQ];		/* (0.13) its jobs' time on the GPU */
   uint32_t done[V3D_NQ];		/* and how many finished */
   struct v3d_syncobj *syncobjs;		/* handle (from 1) */
+  uint32_t pages;			/* (0.49) its BOs' pages (not imported) */
+  uint32_t reserve;			/* (0.49) DRM_IOCTL_RISCOS_RESERVE, in pages */
 };
 
 /* (V3DRender_Info r8 points at this: its layout is part of the
@@ -505,6 +507,9 @@ void v3d_pool_trim (struct v3d_dev *v3d, uint32_t keep);
 int v3d_programs_open (struct v3d_dev *v3d);
 int v3d_pool_ahead_due (struct v3d_dev *v3d);
 void v3d_pool_ahead (struct v3d_dev *v3d);
+uint32_t v3d_pool_keep (struct v3d_dev *v3d);
+uint32_t v3d_ahead_target (struct v3d_dev *v3d);
+int v3d_reserve (struct v3d_dev *v3d, int f, struct drm_riscos_reserve *args);
 /* (0.30) a free BO slot or a file's free handle, growing the table if
    need be (0 if none can be had); and a refusal counted and logged */
 int v3d_bo_slot (struct v3d_dev *v3d);

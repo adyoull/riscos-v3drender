@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 48		/* 0.48 */
+#define VERSION 49		/* 0.49 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -1836,7 +1836,7 @@ mod_command (int index, const char *tail, int argc)
 	      if (!dev->pool_reserve)
 		dev->pool_reserve = V3D_RESERVE_NONE;	/* (0 means the default) */
 	    }
-	  v3d_pool_trim (dev, dev->pool_max);
+	  v3d_pool_trim (dev, v3d_pool_keep (dev));
 	  return 0;
 	}
       /* (0.45) *V3DRender counters [<event> ...|off]: the performance
@@ -2233,6 +2233,12 @@ mod_command (int index, const char *tail, int argc)
       write0 (": ");
       write_dec (pages * 4);
       write0 (" KB");
+      if (file->reserve)
+	{
+	  write0 (", expects ");		/* (0.49) DRM_IOCTL_RISCOS_RESERVE */
+	  write_dec (file->reserve * 4);
+	  write0 (" KB");
+	}
       newline ();
     }
   /* (0.25) freed BOs' pages kept for the next */
@@ -2241,8 +2247,7 @@ mod_command (int index, const char *tail, int argc)
   write0 (" (up to ");
   write_dec (dev->pool_max * 4);
   write0 (", kept between programs too); claimed ahead: ");	/* (0.48) */
-  write_dec (dev->pool_reserve == V3D_RESERVE_NONE ? 0
-	     : (dev->pool_reserve < dev->pool_max ? dev->pool_reserve : dev->pool_max) * 4);
+  write_dec (v3d_ahead_target (dev) * 4);	/* (0.49) with programs' reserves */
   write0 (" KB, ");
   write_dec (dev->stats.pages_ahead * 4);
   write0 (" KB so far");

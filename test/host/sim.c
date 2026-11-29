@@ -1554,6 +1554,63 @@ test_048_reserve (void)
   teardown ();				/* and every page given back */
 }
 
+/* (0.49) DRM_IOCTL_RISCOS_RESERVE: a program says what it will make */
+static void
+test_049_reserve_ioctl (void)
+{
+  setup (42);
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  now_cs = 5000;
+  int f = v3d_open (dev, 5);
+  uint32_t own = 512;				/* (the test's area is 16 MB) */
+  dev->pool_reserve = own;
+  CHECK (v3d_ahead_target (dev) == own && v3d_pool_keep (dev) == V3D_POOL_DEFAULT);
+  struct drm_riscos_reserve r = { .bytes = 6u << 20 };
+  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_RESERVE, &r) == 0 && dev->files[f].reserve == 1536);
+  CHECK (v3d_ahead_target (dev) == 1536 && dev->pool_pages == 0);	/* to come, while quiet */
+  r.flags = DRM_RISCOS_RESERVE_NOW;
+  int c0 = claims;
+  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_RESERVE, &r) == 0);
+  CHECK (dev->pool_pages == 1536 && r.ready_kb == 6144 && claims > c0);
+  CHECK (!v3d_pool_ahead_due (dev));
+  /* its buffers count against it: no more ahead as it makes them */
+  c0 = claims;
+  uint32_t a = bo_new (f, 1 << 20, 0), b = bo_new (f, 1 << 20, 0);
+  CHECK (a && b && claims == c0 && dev->files[f].pages == 512);
+  CHECK (v3d_ahead_target (dev) == 1024 && dev->pool_pages == 1024);
+  now_cs += 100;
+  CHECK (!v3d_pool_ahead_due (dev));
+  /* freed: kept (it still expects them) */
+  CHECK (gem_close (f, a) == 0 && dev->files[f].pages == 256 && dev->pool_pages == 1280);
+  /* a second program's adds to it */
+  int g = v3d_open (dev, 6);
+  struct drm_riscos_reserve r2 = { .bytes = 2u << 20 };
+  CHECK (ioctl_ (g, DRM_IOCTL_RISCOS_RESERVE, &r2) == 0);
+  CHECK (v3d_ahead_target (dev) == 1280 + 512);
+  /* no more than half the area */
+  struct drm_riscos_reserve big = { .bytes = 1ull << 32 };
+  CHECK (ioctl_ (g, DRM_IOCTL_RISCOS_RESERVE, &big) == 0 && v3d_ahead_target (dev) == dev->area_pages / 2);
+  /* withdrawn; and closing ends it */
+  big.bytes = 0;
+  CHECK (ioctl_ (g, DRM_IOCTL_RISCOS_RESERVE, &big) == 0 && v3d_ahead_target (dev) == 1280);
+  v3d_close (dev, g);
+  CHECK (v3d_ahead_target (dev) == 1280);
+  /* refused: unknown flags; the desktop's own file */
+  struct drm_riscos_reserve bad = { .bytes = 4096, .flags = 2 };
+  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_RESERVE, &bad) == -V3D_EINVAL);
+  int t = v3d_open (dev, 7);
+  dev->twod.file = t;
+  bad.flags = 0;
+  CHECK (ioctl_ (t, DRM_IOCTL_RISCOS_RESERVE, &bad) == -V3D_EINVAL);
+  dev->twod.file = -1;
+  v3d_close (dev, t);
+  /* closing: the reserve ends; its BO held by a job counts for no one */
+  v3d_close (dev, f);
+  CHECK (v3d_ahead_target (dev) == own && dev->files[f].pages == 0 && dev->files[f].reserve == 0);
+  CHECK (dev->pool_pages <= V3D_POOL_DEFAULT);
+  teardown ();
+}
+
 static void
 test_030_tables (void)
 {
@@ -3073,6 +3130,7 @@ main (void)
   test_025_pool ();
   test_026_no_page_ops ();
   test_048_reserve ();
+  test_049_reserve_ioctl ();
   test_030_tables ();
   test_031_present ();
   test_038_scale ();

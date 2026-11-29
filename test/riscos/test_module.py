@@ -611,7 +611,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 48 and out[8] != 0, "version 0.48, statistics in r8")
+    check(out[0] == 49 and out[8] != 0, "version 0.49, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -2231,6 +2231,31 @@ def test_048_ahead(data):
     kept = int(s[i + 21:].split()[0]) if i >= 0 else 0
     check(kept > 0, "(0.48) the last program closed: its pages kept (%d KB)" % kept)
     check(mod.finalise() is None and not getattr(m, "tickers", []), "(0.48) the ticker removed at the end")
+    # (0.49) DRM_IOCTL_RISCOS_RESERVE: what a program says it will make
+    m = Pi4()
+    mod = Module(m, data, 0x20010000)
+    check(initialise(mod, "NoWFI") is None, "(0.49) loads")
+    out, e = mod.swi(1, {0: 0})
+    f = out[0]
+    mod.command("V3DRender", "pool 4 reserve 1", 4)  # (so the program's 6 MB is what counts)
+    m.claim_calls = []
+    ret, b = ioctl(R["IOCTL_RESERVE"], struct.pack("<QII", 6 << 20, 1, 0))
+    ready = struct.unpack_from("<I", b, 12)[0]
+    check(ret == 0 and ready >= 6 * 1024 and m.claim_calls,
+          "(0.49) RESERVE 6 MB with the pool at 4, now: claimed before it returns (%d KB ready)" % ready)
+    s = status()
+    check("expects 6144 KB" in s and "claimed ahead: 6144 KB" in s,
+          "(0.49) *V3DRender shows it: %s" % [l for l in s.splitlines() if "expects" in l or "ahead" in l])
+    m.claim_calls = []
+    ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 2 << 20, 0, 0, 0))
+    check(ret == 0 and not m.claim_calls, "(0.49) a 2 MB buffer then claims nothing")
+    check("claimed ahead: 4096 KB" in status(), "(0.49) and it counts against the 6: 4 MB more ahead")
+    ret, b = ioctl(R["IOCTL_RESERVE"], struct.pack("<QII", 4096, 2, 0))
+    check(ret != 0, "(0.49) unknown flags refused")
+    ret, b = ioctl(R["IOCTL_RESERVE"], struct.pack("<QII", 0, 0, 0))
+    check(ret == 0 and "expects" not in status(), "(0.49) withdrawn")
+    mod.swi(2, {0: f})
+    mod.finalise()
     # a 1 GB Pi: 16 MB kept, 8 ahead
     m = Pi4()
     m.dram_mb = 1024
@@ -2262,7 +2287,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.48: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.49: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

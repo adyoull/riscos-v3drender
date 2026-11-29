@@ -316,6 +316,15 @@ and their GPU time is in everyone's figures (`DRM_IOCTL_RISCOS_FILE_STATS`),
 not the program's. The desktop's work never waits for a program's: while
 a program has jobs queued or running, it is left to the CPU.
 
+## DRM_IOCTL_RISCOS_RESERVE: a program's buffer memory, claimed ahead (0.49)
+
+`_IOC(_IOC_READ | _IOC_WRITE, 'R', 0x05, 16)`, `struct drm_riscos_reserve { __u64 bytes; __u32 flags; __u32 ready_kb; }`. Through RISC3D's ioctl SWI as any other.
+- `bytes`: how much buffer memory the program expects to make, in all. It replaces the file's last statement; 0 withdraws it; it ends when the file is closed.
+- V3DRender keeps `bytes` less what the file's buffers already hold claimed ahead (added to other programs', at least `*V3DRender pool`'s reserve, at most half the buffer area). It fills it while no program is calling, and keeps freed pages while reserves want them.
+- `flags`: `DRM_RISCOS_RESERVE_NOW` (1) claims it before returning (about 60 µs a page on a quiet desktop: 64 MB takes about a second), so a program's first buffers cost nothing. Other bits: -EINVAL.
+- `ready_kb` (out): the KB claimed ahead now, for any program.
+- Older V3DRender: -EINVAL (an unknown request); nothing else changes, so a program can always try it.
+
 ## RISC3D reason 7: the GPU's performance counters (0.45)
 
 V3DRender registers with RISC3D flags bit 6 and answers driver reason 7 (RISC3D's `RISC3D_Counters`, &5AF88). V3D 4.2 has 87 events (numbered as Linux's `v3d_perfmon.c`) and 32 counters.

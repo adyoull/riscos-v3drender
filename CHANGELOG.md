@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.49: a program can say how much buffer memory it will make (29 November 2026)
+
+- **`DRM_IOCTL_RISCOS_RESERVE`** ('R', 0x05, 16 bytes: `{ u64 bytes; u32 flags; u32 ready_kb; }`). The owner asked for it after Strada's 0.48 results. 32 MB ahead wasn't enough for Strada's start plus its GPU test page, and a page that animates leaves no quiet moments to claim in.
+  - A program says how much it expects to make, in all.
+  - V3DRender keeps that much, less what the program's buffers already hold, claimed ahead for it, on top of the other programs' and at least the reserve setting. It's capped at half the buffer area.
+  - `DRM_RISCOS_RESERVE_NOW` claims it before returning; a program's start is the time for that.
+  - The statement replaces the last one; 0 withdraws it; it ends when the file closes.
+  - `ready_kb` returns what's claimed ahead now.
+  - Freed buffers' pages are kept while a program's reserve wants them.
+- Each file now counts its buffers' pages. When a file closes, buffers that jobs still hold no longer count as its own.
+- `*V3DRender` shows each program's "expects N KB", and "claimed ahead" now includes what programs ask for.
+- **Kit 51:** `V3DJob creates <n> <KB> <quiet cs> [<reserve MB>]` makes a RESERVE with NOW first.
+- **Tests:**
+  - Host `test_049_reserve_ioctl`: background and NOW; buffers counted against it; freed pages kept; two programs' added; half the area at most; withdrawn; ended at close; unknown flags and the desktop's file refused.
+  - Emulator: RESERVE 6 MB NOW claims before returning; `*V3DRender` shows it; a 2 MB buffer then claims nothing and leaves 4 MB ahead; refusals; withdrawal.
+
 ## 0.48: buffers' pages claimed ahead and kept between programs (29 November 2026)
 
 - **Why:** Strada's first page load (29 Nov) made 124 buffers at about 20 ms each, 3.1 s of the web task. `*V3DRender` on the Pi put almost all of it in claiming pages from RISC OS (10.4 ms of an average 10.6, about 115 µs a page). Zeroing (0.1 ms) and V3DRender's own work are tiny.
