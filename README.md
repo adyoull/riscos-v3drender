@@ -6,7 +6,7 @@ runs in the program and sends its work to V3DRender, as it sends it to
 Linux's v3d driver through a DRM device. RISC3D lists V3DRender as the
 machine's 3D driver.
 
-**Version 0.49, 29 November 2026.** Tested on a Raspberry Pi 4 under native
+**Version 0.50, 29 November 2026.** Tested on a Raspberry Pi 4 under native
 RISC OS 5:
 
 - Mesa's v3d driver (Mesa 26.1.6, through riscos-mesa) draws with it:
@@ -227,10 +227,12 @@ Load options (0.09), in any order:
   on the GPU gives nothing up. `*V3DRender` and Configure's RISC3D
   window say "none yet" until then.
   - `Early`: the memory and interrupt at load, as before 0.35.
-  - `FreeOnly`: only pages nothing else is using. Without it, V3DRender
-    asks RISC OS for runs of pages above 1 GB, and RISC OS moves another
-    module's pages out of the way if they're in the run. With it, such
-    runs are passed over (`*V3DRender` counts them).
+  - `FreeOnly`: only pages nothing else is using: runs with a page in
+    use are passed over (`*V3DRender` counts them). The default since
+    0.50.
+  - `MovePages` (0.50): as 0.35-0.49 by default: V3DRender asks RISC OS
+    for runs of pages above 1 GB, and RISC OS moves another program's
+    pages out of the way if they're in the run.
   - Options are whole words since 0.27; before that, any word starting
     "no" was taken as `NoWFI`.
   - (0.33) `V3DRender$Options` gives these when V3DRender is loaded with

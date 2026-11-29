@@ -611,7 +611,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 49 and out[8] != 0, "version 0.49, statistics in r8")
+    check(out[0] == 50 and out[8] != 0, "version 0.50, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -1843,7 +1843,7 @@ def test_035_first_use(data):
         m = Pi4()
         m.used_pages = set(range(GBP, GBP + 300))         # another module's pages
         mod = Module(m, data, 0x20010000)
-        initialise(mod, "NoWFI" + (" FreeOnly" if free_only else ""), early=False)
+        initialise(mod, "NoWFI" + (" FreeOnly" if free_only else " MovePages"), early=False)
         out, e = mod.swi(1, {0: 0})
         claimed = [pa >> 12 for a in m.areas.values() for pa in a["claimed"].values()]
         hit = [p for p in claimed if p in m.used_pages]
@@ -1852,11 +1852,11 @@ def test_035_first_use(data):
                   "(0.35) FreeOnly: no page in use claimed (%d claimed, %d in use)" % (len(claimed), len(hit)))
             m.output = ""
             mod.command("V3DRender")
-            check("FreeOnly: runs passed over (in use): " in m.output and "passed over (in use): 0\n" not in m.output,
+            check("Free pages only: runs passed over (in use): " in m.output and "passed over (in use): 0\n" not in m.output,
                   "(0.35) FreeOnly's count shown")
         else:
             check(e is None and hit and not getattr(m, "free_asks", 0),
-                  "(0.35) without FreeOnly the pages in use are asked for (%d), as before" % len(hit))
+                  "(0.35) with MovePages (0.50) the pages in use are asked for (%d), as before" % len(hit))
         mod.swi(2, {0: out[0]})
         mod.finalise()
 
@@ -2223,7 +2223,8 @@ def test_048_ahead(data):
     check(mod.command("V3DRender", "claim free on", 3) is None and "free pages only" in status(),
           "(0.48) *V3DRender claim free on")
     mod.command("V3DRender", "claim free off", 3)
-    check("free pages only" not in status(), "(0.48) claim free off")
+    check("free pages only" not in status() and "moving pages in use" in status(), "(0.48) claim free off")
+    mod.command("V3DRender", "claim free on", 3)
     # the last program gone: its pages kept for the next
     mod.swi(2, {0: f})
     s = status()
@@ -2287,7 +2288,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.49: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.50: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

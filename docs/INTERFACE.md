@@ -323,7 +323,7 @@ a program has jobs queued or running, it is left to the CPU.
 - V3DRender keeps `bytes` less what the file's buffers already hold claimed ahead (added to other programs', at least `*V3DRender pool`'s reserve, at most half the buffer area). It fills it while no program is calling, and keeps freed pages while reserves want them.
 - `flags`: `DRM_RISCOS_RESERVE_NOW` (1) claims it before returning (about 60 µs a page on a quiet desktop: 64 MB takes about a second), so a program's first buffers cost nothing. Other bits: -EINVAL.
 - `ready_kb` (out): the KB claimed ahead now, for any program.
-- Older V3DRender: -EINVAL (an unknown request); nothing else changes, so a program can always try it.
+- Older V3DRender: an unknown request. Through RISC3D that reaches the program as ENOTTY (riscos-mesa, 0.46); straight from V3DRender_Ioctl it's -EINVAL. Treat both as "not offered": nothing else changes, so a program can always try it.
 
 ## RISC3D reason 7: the GPU's performance counters (0.45)
 

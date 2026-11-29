@@ -1,3 +1,8 @@
+V3DRender 0.50: kit 52
+======================
+Same tests as kit 51; Check, Scale and BOFrag load 0.50 (free pages
+only, by default).
+
 V3DRender 0.49: kit 51
 ======================
 Same tests as kit 50; Check, Scale and BOFrag load 0.49. New:

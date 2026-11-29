@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 49		/* 0.49 */
+#define VERSION 50		/* 0.50 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -1419,7 +1419,7 @@ init (const char *tail, void *pw)
     }
   pi4_no_wfi = 0;
   pi4_low_mem = 0;
-  pi4_free_only = 0;
+  pi4_free_only = 1;			/* (0.50) the default: never move another's pages */
   early = 0;
   pi4_poll = 0;
   no_irq = no_risc3d = 0;
@@ -1453,7 +1453,11 @@ init (const char *tail, void *pw)
 	  pi4_piece_mb = parse_dec (t);
 	}
       else if (word_is (t, "freeonly"))
-	pi4_free_only = 1;		/* (0.35) never move another module's pages */
+	pi4_free_only = 1;		/* (0.35) never move another module's pages;
+					   (0.50) the default */
+      else if (word_is (t, "movepages"))
+	pi4_free_only = 0;		/* (0.50) 0.35-0.49's default: named pages above
+					   1 GB even if in use (RISC OS moves them) */
       else if (t[0] == '2' && (t[1] | 32) == 'd')
 	twod_wanted = (t[2] | 32) == 'a' || (t[3] | 32) == 'a' ? TWOD_ASYNC : TWOD_ON;
       else if (word_is (t, "log") || ((t[0] | 32) == 'l' && (t[1] | 32) == 'o' && (t[2] | 32) == 'g' && t[3] == '='))
@@ -1511,7 +1515,7 @@ init (const char *tail, void *pw)
       if (no_irq) b = put_str (b, end, " NoIRQ");
       if (no_risc3d) b = put_str (b, end, " NoRISC3D");
       if (pi4_low_mem) b = put_str (b, end, " LowMem");
-      if (pi4_free_only) b = put_str (b, end, " FreeOnly");
+      if (!pi4_free_only) b = put_str (b, end, " MovePages");
       if (early) b = put_str (b, end, " Early");
       b = put_str (b, end, " Size ");
       b = put_dec (b, end, pi4_area_mb);
@@ -2270,7 +2274,7 @@ mod_command (int index, const char *tail, int argc)
   write0 (pt >= 0x40000000u ? " (above 1 GB)" : " (below 1 GB)");
   newline ();
   if (pi4_free_only)
-    line ("FreeOnly: runs passed over (in use): ", pi4_free_skips);	/* (0.35) */
+    line ("Free pages only: runs passed over (in use): ", pi4_free_skips);	/* (0.35; 0.50 default) */
 memory_done:;
   int n = 0;
   for (int i = 0; i < V3D_MAX_FILES; i++)
@@ -2449,7 +2453,7 @@ memory_done:;
       write0 (" given back: below 1 GB); claims of up to ");
       write_dec (pi4_claim_batch);		/* (0.41) */
       write0 (pi4_claim_small ? " pages a call, small on" : " pages a call, small off");
-      write0 (pi4_free_only ? ", free pages only" : "");	/* (0.48) */
+      write0 (pi4_free_only ? ", free pages only" : ", moving pages in use");	/* (0.48; 0.50) */
       write0 (trace_on ? ", traced" : "");
       newline ();
     }

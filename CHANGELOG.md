@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.50: only free pages by default, so RISC OS never moves another program's pages for V3DRender (29 November 2026)
+
+- **Why:**
+  - Since 0.12, V3DRender has asked for particular pages above 1 GB, to keep out of the VideoCore's first 1 GB. When one was in use, RISC OS moved that program's page out of the way.
+  - With 0.49's `RESERVE NOW` (64 MB at once), riscos-mesa saw one start-up abort in 15 runs, a program's stack that couldn't grow, straight after the claim. It isn't proven to be the moves. But moved pages have caused trouble before (0.23: the browser's GPU drawing), and 0.48's measurements showed claiming only free pages costs nothing.
+- **Now the default is `FreeOnly`'s behaviour:** a run with a page in use is passed over, and the next is tried, up to 512 times. After that the kernel picks pages itself, which also moves nothing. `*V3DRender claim free on|off` still switches it while running.
+- **New option `MovePages`:** 0.35–0.49's default, should it ever be wanted. `FreeOnly` is still accepted.
+- **Status:**
+  - "Free pages only: runs passed over (in use): N";
+  - the claims line ends "free pages only" or "moving pages in use".
+- **Measured on the owner's Pi (test build):**
+  - 248 buffers of 248 KB took 3.9 ms each with nothing ahead.
+  - `RESERVE 64 MB NOW` took 101 cs, then 0.1 ms a buffer.
+  - All of these are the same as 0.49. Only 2 runs were passed over, and all buffers stayed above 1 GB.
+- **INTERFACE.md:** through RISC3D an unknown request reaches a program as ENOTTY. Treat ENOTTY and EINVAL alike as "not offered" (riscos-mesa's note).
+- **Tests:** host 5,608, emulator 394,465. The emulator's 0.35 test runs its "without" case with `MovePages`; `claim free off` shows "moving pages in use".
+
 ## 0.49: a program can say how much buffer memory it will make (29 November 2026)
 
 - **`DRM_IOCTL_RISCOS_RESERVE`** ('R', 0x05, 16 bytes: `{ u64 bytes; u32 flags; u32 ready_kb; }`). The owner asked for it after Strada's 0.48 results. 32 MB ahead wasn't enough for Strada's start plus its GPU test page, and a page that animates leaves no quiet moments to claim in.
