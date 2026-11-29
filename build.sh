@@ -49,7 +49,12 @@ for c in common/cmodule.c riscos/module.c riscos/plat_pi4.c riscos/twod.c $CORE;
   objs="$objs $o"
 done
 ${T}gcc $MC $ML -o out/obj/V3DRender.elf $objs -lgcc
-${T}gcc $MC $ML -Wl,--defsym=__link_base=0x10000 -o out/obj/V3DRender-64k.elf $objs -lgcc
+# (0.51) the second link at 64 KB with its own script: this linker doesn't
+# see a command line's --defsym in the script's DEFINED(), so 0.16-0.50's
+# second link also came out at 0 and check-pic compared an image with
+# itself (EtnaRender found it, 29 Nov 2026)
+sed 's/DEFINED(__link_base) ? __link_base : 0/0x10000/' common/module.ld > out/obj/module-64k.ld
+${T}gcc $MC ${ML/common\/module.ld/out\/obj\/module-64k.ld} -o out/obj/V3DRender-64k.elf $objs -lgcc
 ${T}objcopy -O binary out/obj/V3DRender.elf out/obj/V3DRender-0.bin
 ${T}objcopy -O binary out/obj/V3DRender-64k.elf out/obj/V3DRender-1.bin
 python3 -B common/check-pic.py out/obj/V3DRender-0.bin out/obj/V3DRender-1.bin 0x10000 \

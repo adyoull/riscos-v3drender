@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (build only)
+
+- **The position check now checks.** Since 0.16, `build.sh`'s second link (at 64 KB, for `common/check-pic.py`) set the base with `--defsym`, which this linker doesn't see in the script's `DEFINED()`. So the second image also came out at 0, and the check compared an image with itself. EtnaRender found it in its copy of the framework (29 Nov 2026).
+  - The second link now uses a copy of `module.ld` with the base written in.
+  - `check-pic.py` fails if the images are identical, or if no GOT word moved by the base. It prints how many did.
+- **Run on 0.50's code it's clean:** 408 GOT entries, 405 moved by the base, nothing outside the GOT. The 0.50 module is byte for byte the same (md5 795d1445…), so nothing released needs remaking.
+
 ## 0.50: only free pages by default, so RISC OS never moves another program's pages for V3DRender (29 November 2026)
 
 - **Why:**
