@@ -137,6 +137,8 @@ struct v3d_file
   struct v3d_syncobj *syncobjs;		/* handle (from 1) */
   uint32_t pages;			/* (0.49) its BOs' pages (not imported) */
   uint32_t reserve;			/* (0.49) DRM_IOCTL_RISCOS_RESERVE, in pages */
+  uint32_t peak;			/* (0.51) the most pages its BOs have held */
+  int keep_only;			/* (0.51) DRM_RISCOS_RESERVE_KEEP_ONLY */
 };
 
 /* (V3DRender_Info r8 points at this: its layout is part of the
@@ -255,6 +257,8 @@ struct v3d_dev
      platform's ticker); last_call_cs is when one last did */
   uint32_t pool_reserve, last_call_cs, ahead_retry_cs;
   int program_seen;			/* (0.48) none ahead until a program has used the GPU */
+  uint32_t keep_cap;			/* (0.51) most pages kept for programs' peaks
+					   and statements (0: a quarter of the area) */
   /* (0.26) set by the platform while it is inside a call where RISC OS
      memory mustn't be claimed or given back (GraphicsV: each claim or
      release tells the Wimp memory moved, in the middle of its redraw;

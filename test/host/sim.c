@@ -1411,6 +1411,7 @@ test_026_no_page_ops (void)
   CHECK (gem_close (f, a) == 0 && dev->pool_pages == 4);
   int base = pages_claimed ();
   dev->pool_max = 4;
+  dev->keep_cap = 1;			/* (0.51: else its peak is kept for it) */
   /* a close past the limit: kept, for later */
   dev->no_page_ops = 1;
   int c0 = claims, r0 = releases;
@@ -1596,7 +1597,7 @@ test_049_reserve_ioctl (void)
   v3d_close (dev, g);
   CHECK (v3d_ahead_target (dev) == 1280);
   /* refused: unknown flags; the desktop's own file */
-  struct drm_riscos_reserve bad = { .bytes = 4096, .flags = 2 };
+  struct drm_riscos_reserve bad = { .bytes = 4096, .flags = 4 };	/* (2 is keep-only since 0.51) */
   CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_RESERVE, &bad) == -V3D_EINVAL);
   int t = v3d_open (dev, 7);
   dev->twod.file = t;
@@ -1608,6 +1609,58 @@ test_049_reserve_ioctl (void)
   v3d_close (dev, f);
   CHECK (v3d_ahead_target (dev) == own && dev->files[f].pages == 0 && dev->files[f].reserve == 0);
   CHECK (dev->pool_pages <= V3D_POOL_DEFAULT);
+  teardown ();
+}
+
+/* (0.51) freed pages kept for a program up to its own peak; RESERVE's
+   keep-only form */
+static void
+test_051_peak_keep (void)
+{
+  setup (42);
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  dev->pool_max = 256;				/* 1 MB kept by setting */
+  dev->pool_reserve = V3D_RESERVE_NONE;
+  dev->keep_cap = 0;				/* a quarter of the area: 1024 */
+  int f = v3d_open (dev, 5);
+  /* a burst: 8 MB of buffers, freed, made again */
+  uint32_t h[8];
+  for (int i = 0; i < 8; i++)
+    h[i] = bo_new (f, 1 << 20, 0);
+  CHECK (dev->files[f].pages == 2048 && dev->files[f].peak == 2048);
+  for (int i = 0; i < 8; i++)
+    CHECK (gem_close (f, h[i]) == 0);
+  /* kept up to its peak, no more than the cap (a quarter of the area) */
+  CHECK (dev->files[f].pages == 0 && dev->files[f].peak == 2048);
+  CHECK (v3d_pool_keep (dev) == 1024 && dev->pool_pages == 1024);
+  dev->keep_cap = 4096;
+  CHECK (v3d_pool_keep (dev) == 2048);
+  for (int i = 0; i < 8; i++)
+    h[i] = bo_new (f, 1 << 20, 0);
+  for (int i = 0; i < 8; i++)
+    CHECK (gem_close (f, h[i]) == 0);
+  CHECK (dev->pool_pages == 2048);		/* all of the second visit's kept */
+  int c0 = claims;
+  for (int i = 0; i < 8; i++)
+    h[i] = bo_new (f, 1 << 20, 0);
+  CHECK (claims == c0 && dev->pool_pages == 0);	/* the third visit claims nothing */
+  for (int i = 0; i < 8; i++)
+    CHECK (gem_close (f, h[i]) == 0);
+  /* the desktop's own file doesn't count */
+  int t = v3d_open (dev, 6);
+  dev->twod.file = t;
+  CHECK (v3d_pool_keep (dev) == 2048);
+  dev->twod.file = -1;
+  v3d_close (dev, t);
+  /* keep-only: kept up to the statement, nothing claimed ahead */
+  struct drm_riscos_reserve r = { .bytes = 12u << 20,
+				  .flags = DRM_RISCOS_RESERVE_KEEP_ONLY | DRM_RISCOS_RESERVE_NOW };
+  c0 = claims;
+  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_RESERVE, &r) == 0 && claims == c0);
+  CHECK (dev->files[f].keep_only && v3d_ahead_target (dev) == 0 && v3d_pool_keep (dev) == 3072);
+  /* closing: back to the setting */
+  v3d_close (dev, f);
+  CHECK (v3d_pool_keep (dev) == 256 && dev->pool_pages <= 256);
   teardown ();
 }
 
@@ -3131,6 +3184,7 @@ main (void)
   test_026_no_page_ops ();
   test_048_reserve ();
   test_049_reserve_ioctl ();
+  test_051_peak_keep ();
   test_030_tables ();
   test_031_present ();
   test_038_scale ();

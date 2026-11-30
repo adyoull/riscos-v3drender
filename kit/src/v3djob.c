@@ -1664,6 +1664,8 @@ test_scale_time (void)
    quiet wait of wait_cs (pages may be claimed ahead in it): their time,
    as a program's first buffers (Strada's page load: 124 of about 250 KB).
    Freed after. */
+static unsigned creates_rounds = 1;
+
 static void
 test_creates (unsigned n, unsigned kb, unsigned wait_cs, unsigned reserve_mb)
 {
@@ -1687,25 +1689,31 @@ test_creates (unsigned n, unsigned kb, unsigned wait_cs, unsigned reserve_mb)
   unsigned t = now_cs ();
   while (now_cs () - t < wait_cs)
     ;
-  unsigned t0 = now_cs (), made = 0;
-  for (unsigned i = 0; i < n; i++)
+  for (unsigned round = 1; round <= creates_rounds; round++)
     {
-      struct drm_v3d_create_bo c = { .size = kb * 1024 };
-      if (ioctl_ (DRM_IOCTL_V3D_CREATE_BO, &c))
-	break;
-      h[i] = c.handle, made++;
-    }
-  unsigned took = now_cs () - t0;
-  for (unsigned i = 0; i < made; i++)
-    {
-      struct drm_gem_close g = { .handle = h[i] };
-      ioctl_ (DRM_IOCTL_GEM_CLOSE, &g);
+      /* (0.51) more than one round: made, freed, made again (a game
+	 coming back to an area) */
+      unsigned t0 = now_cs (), made = 0;
+      for (unsigned i = 0; i < n; i++)
+	{
+	  struct drm_v3d_create_bo c = { .size = kb * 1024 };
+	  if (ioctl_ (DRM_IOCTL_V3D_CREATE_BO, &c))
+	    break;
+	  h[i] = c.handle, made++;
+	}
+      unsigned took = now_cs () - t0;
+      for (unsigned i = 0; i < made; i++)
+	{
+	  struct drm_gem_close g = { .handle = h[i] };
+	  ioctl_ (DRM_IOCTL_GEM_CLOSE, &g);
+	}
+      char what[140];
+      snprintf (what, sizeof what, "round %u: %u buffers of %u KB after %u cs quiet: %u cs, %u.%u ms each",
+		round, made, kb, wait_cs, took, made ? took * 10 / made : 0,
+		made ? took * 100 / made % 10 : 0);
+      check (made == n, what);
     }
   free (h);
-  char what[120];
-  snprintf (what, sizeof what, "%u buffers of %u KB after %u cs quiet: %u cs, %u.%u ms each",
-	    made, kb, wait_cs, took, made ? took * 10 / made : 0, made ? took * 100 / made % 10 : 0);
-  check (made == n, what);
 }
 
 /* Test 16 (0.39): buffers in Mesa's sizes, as David Sharp's BOFrag.
@@ -1842,10 +1850,14 @@ main (int argc, char **argv)
     else if (!strcmp (argv[i], "quads") && i + 2 < argc)
       quads = (unsigned) atoi (argv[i + 1]), variant = (unsigned) strtoul (argv[i + 2], 0, 0), i += 2;
     else if (!strcmp (argv[i], "creates") && i + 3 < argc)	/* (0.48) test 19 alone */
-      creates = (unsigned) atoi (argv[i + 1]), ckb = (unsigned) atoi (argv[i + 2]),
-	cwait = (unsigned) atoi (argv[i + 3]), i += 3,
-	creserve = i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9'
-	  ? (unsigned) atoi (argv[++i]) : 0;	/* (0.49) and a RESERVE first */
+      {
+	creates = (unsigned) atoi (argv[i + 1]), ckb = (unsigned) atoi (argv[i + 2]);
+	cwait = (unsigned) atoi (argv[i + 3]), i += 3;
+	if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
+	  creserve = (unsigned) atoi (argv[++i]);	/* (0.49) and a RESERVE first */
+	if (i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '9')
+	  creates_rounds = (unsigned) atoi (argv[++i]);	/* (0.51) rounds */
+      }
     else if (!strcmp (argv[i], "frag"))
       frag = 1;				/* (0.39) test 16 only */
     else if (!strcmp (argv[i], "replay") && i + 1 < argc)

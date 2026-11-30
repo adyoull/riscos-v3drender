@@ -611,14 +611,14 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 50 and out[8] != 0, "version 0.50, statistics in r8")
+    check(out[0] == 51 and out[8] != 0, "version 0.51, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
     # RISC3D: registered as a DRM device; its calls open, describe, close
     d = m.risc3d
-    check(d is not None and d["flags"] == 121 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
+    check(d is not None and d["flags"] == 249 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
           and "RISC3D_Register" in m.swi_lookups,
           "registered with RISC3D as a DRM device (%s)" % d)
     if d:
@@ -711,6 +711,27 @@ def main():
         check(not v and o[2] == need and struct.unpack_from("<I", bytes(m.uc.mem_read(B, 288)), 280)[0] == 0
               and struct.unpack_from("<I", bytes(m.uc.mem_read(B, 8)), 4)[0] == 288,
               "(0.44) reason 6 without room for the client: the block, nclients 0, size 288")
+        # (0.51) reason 8: the memory settings, for RISC3D's Configure window
+        def drv(reason, regs):
+            regs = dict(regs)
+            regs.update({0: reason, 12: d["r12"]})
+            o, v, _ = m.call(d["entry"], regs)
+            return o, v
+        o, e = drv(8, {1: 0})
+        check(not e and o[0] == 32 and o[1] == 32, "(0.51) reason 8 reads 32 MB kept, 32 ahead (%s)" % o[:4])
+        o, e = drv(8, {1: 1, 2: 64, 3: 0xFFFFFFFF})
+        check(not e and o[0] == 64 and o[1] == 32, "(0.51) sets kept to 64, ahead left (%s)" % o[:2])
+        m.output = ""
+        mod.command("V3DRender")
+        check("(up to 65536, kept between programs too); claimed ahead: 32768 KB" in m.output,
+              "(0.51) *V3DRender shows reason 8's setting")
+        o, e = drv(8, {1: 1, 2: 0xFFFFFFFF, 3: 0})
+        check(not e and o[0] == 64 and o[1] == 0, "(0.51) ahead 0: none (%s)" % o[:2])
+        mod.command("V3DRender", "pool 32 reserve 32", 4)
+        o, e = drv(8, {1: 0})
+        check(o[0] == 32 and o[1] == 32, "(0.51) *V3DRender pool and reason 8 agree")
+        o, e = drv(8, {1: 2})
+        check(bool(e), "(0.51) reason 8, r1 = 2: an error")
         # (0.45) reason 7: the performance counters (selected by a Wimp task)
         m.task = 0x4A5B0001
         o, v, _ = m.call(d["entry"], {0: 7, 1: 0, 2: 0, 12: d["r12"]})
@@ -2251,7 +2272,7 @@ def test_048_ahead(data):
     ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 2 << 20, 0, 0, 0))
     check(ret == 0 and not m.claim_calls, "(0.49) a 2 MB buffer then claims nothing")
     check("claimed ahead: 4096 KB" in status(), "(0.49) and it counts against the 6: 4 MB more ahead")
-    ret, b = ioctl(R["IOCTL_RESERVE"], struct.pack("<QII", 4096, 2, 0))
+    ret, b = ioctl(R["IOCTL_RESERVE"], struct.pack("<QII", 4096, 4, 0))   # (2 is keep-only since 0.51)
     check(ret != 0, "(0.49) unknown flags refused")
     ret, b = ioctl(R["IOCTL_RESERVE"], struct.pack("<QII", 0, 0, 0))
     check(ret == 0 and "expects" not in status(), "(0.49) withdrawn")
@@ -2288,7 +2309,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.50: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.51: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

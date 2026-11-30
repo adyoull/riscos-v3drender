@@ -325,6 +325,17 @@ a program has jobs queued or running, it is left to the CPU.
 - `ready_kb` (out): the KB claimed ahead now, for any program.
 - Older V3DRender: an unknown request. Through RISC3D that reaches the program as ENOTTY (riscos-mesa, 0.46); straight from V3DRender_Ioctl it's -EINVAL. Treat both as "not offered": nothing else changes, so a program can always try it.
 
+- **`DRM_RISCOS_RESERVE_KEEP_ONLY` (2, 0.51):** `bytes` only raises what's kept for the program when it frees buffers; nothing is claimed ahead for it, and NOW is ignored.
+- **Without any RESERVE (0.51):** a program's freed pages are kept up to the most its buffers have held, while it has the GPU open (no more than a quarter of the RAM in all).
+
+## RISC3D reason 8: the memory settings (0.51)
+
+V3DRender registers with flags bit 7 and answers driver reason 8, so the machine's settings for kept and claimed-ahead memory can live in RISC3D's Configure window (and its Choices), not in programs' launchers.
+- **r1 = 0:** read. **r1 = 1:** set, with r2 = MB kept for programs' next buffers, r3 = MB of it claimed ahead while programs are quiet (0: none). -1 in either leaves it as it is. Other r1: an error.
+- **Out:** r0 = kept MB, r1 = ahead MB (-1, -1 until set, before the GPU's first use: then the defaults by RAM apply, 32/32 above 1.5 GB, else 16/8), r2 = KB kept now, r3 = KB claimed ahead so far.
+- A setting made before the GPU's first use stands. `*V3DRender pool <MB> reserve <MB>` is the same setting.
+- These are the machine's floor. Each program also has its freed memory kept up to its own peak while it runs, and RESERVE can ask for more.
+
 ## RISC3D reason 7: the GPU's performance counters (0.45)
 
 V3DRender registers with RISC3D flags bit 6 and answers driver reason 7 (RISC3D's `RISC3D_Counters`, &5AF88). V3D 4.2 has 87 events (numbered as Linux's `v3d_perfmon.c`) and 32 counters.

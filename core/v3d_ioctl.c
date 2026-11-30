@@ -124,7 +124,8 @@ v3d_open (struct v3d_dev *v3d, uint32_t owner)
 	  }
 	file->used = 1;
 	file->owner = owner;
-	file->pages = file->reserve = 0;	/* (0.49) */
+	file->pages = file->reserve = file->peak = 0;	/* (0.49, 0.51) */
+	file->keep_only = 0;
 	file->nhandles = V3D_FIRST_HANDLES;
 	return f;
       }
@@ -184,6 +185,8 @@ create_bo (struct v3d_dev *v3d, int f, struct drm_v3d_create_bo *args)
     return ret;
   v3d->bos[bo].file = (int16_t) f;
   v3d->files[f].pages += v3d->bos[bo].npages;	/* (0.49) */
+  if (v3d->files[f].pages > v3d->files[f].peak)
+    v3d->files[f].peak = v3d->files[f].pages;	/* (0.51) */
   v3d->files[f].handles[h] = (uint16_t) bo;
   args->handle = h;
   args->offset = v3d_bo_offset (v3d, bo);

@@ -472,9 +472,33 @@ asked_ahead (struct v3d_dev *v3d)
 {
   uint32_t n = 0;
   for (int f = 0; f < V3D_MAX_FILES; f++)
-    if (v3d->files[f].used && v3d->files[f].reserve > v3d->files[f].pages)
+    if (v3d->files[f].used && !v3d->files[f].keep_only
+	&& v3d->files[f].reserve > v3d->files[f].pages)
       n += v3d->files[f].reserve - v3d->files[f].pages;
   return n < v3d->area_pages / 2 ? n : v3d->area_pages / 2;
+}
+
+/* (0.51) what to keep for programs: for each program with the GPU open,
+   the larger of its statement and the most its BOs have held, less what
+   they hold now. A game that frees an area's textures and comes back
+   to it (dhewm3's Mars City, 29 Nov 2026: 5.5 ms a buffer claiming them
+   again on every visit) finds its own pages; no program has to say so,
+   and no more is held than it used itself. No more than keep_cap. */
+static uint32_t
+asked_keep (struct v3d_dev *v3d)
+{
+  uint32_t n = 0;
+  for (int f = 0; f < V3D_MAX_FILES; f++)
+    {
+      struct v3d_file *fl = &v3d->files[f];
+      if (!fl->used || v3d_internal_file (v3d, f))
+	continue;
+      uint32_t want = fl->reserve > fl->peak ? fl->reserve : fl->peak;
+      if (want > fl->pages)
+	n += want - fl->pages;
+    }
+  uint32_t cap = v3d->keep_cap ? v3d->keep_cap : v3d->area_pages / 4;
+  return n < cap ? n : cap;
 }
 
 /* pages to have claimed ahead: the reserve setting (no more than the
@@ -493,7 +517,9 @@ v3d_ahead_target (struct v3d_dev *v3d)
 uint32_t
 v3d_pool_keep (struct v3d_dev *v3d)
 {
-  uint32_t asked = asked_ahead (v3d);
+  uint32_t asked = asked_ahead (v3d), keep = asked_keep (v3d);
+  if (keep > asked)
+    asked = keep;
   return asked > v3d->pool_max ? asked : v3d->pool_max;
 }
 
@@ -530,11 +556,13 @@ v3d_pool_ahead (struct v3d_dev *v3d)
 int
 v3d_reserve (struct v3d_dev *v3d, int f, struct drm_riscos_reserve *args)
 {
-  if (v3d_internal_file (v3d, f) || (args->flags & ~DRM_RISCOS_RESERVE_NOW))
+  if (v3d_internal_file (v3d, f)
+      || (args->flags & ~(DRM_RISCOS_RESERVE_NOW | DRM_RISCOS_RESERVE_KEEP_ONLY)))
     return -V3D_EINVAL;
   uint64_t pages = (args->bytes + 4095) >> 12;
   v3d->files[f].reserve = pages > 0xFFFFFFu ? 0xFFFFFFu : (uint32_t) pages;
-  if (args->flags & DRM_RISCOS_RESERVE_NOW)
+  v3d->files[f].keep_only = !!(args->flags & DRM_RISCOS_RESERVE_KEEP_ONLY);
+  if ((args->flags & DRM_RISCOS_RESERVE_NOW) && !v3d->files[f].keep_only)
     {
       /* claimed now, a chunk at a time, until there or RISC OS says no */
       while (v3d->pool_pages < v3d_ahead_target (v3d) && !v3d->no_page_ops)

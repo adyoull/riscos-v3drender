@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 50		/* 0.50 */
+#define VERSION 51		/* 0.51 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -536,7 +536,7 @@ register_risc3d (void)
   risc3d_register = n.r[0];
   /* flags: bit 0 a DRM device; (0.20) bit 3 answers reason 4, hardware */
   regs r = {{ 0, (unsigned) driver_entry, 0, (unsigned) "V3DRender (the Pi 4's GPU)",
-	      1 | 8 | 16 | 32 | 64, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6; (0.45) bit 6: 7 */
+	      1 | 8 | 16 | 32 | 64 | 128, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6; (0.45) bit 6: 7; (0.51) bit 7: 8 */
   log_once (1u << 0, "registering with RISC3D");
   registered = !swix_regs (risc3d_register, &r);
   log_once (1u << 1, registered ? "registered with RISC3D" : "RISC3D refused the registration");
@@ -673,6 +673,34 @@ desktop_2d (int mode)
   if (!e && twod.mode != mode)
     e = ERR (err_2d);
   return e;
+}
+
+/* (0.51) The memory kept for programs' next buffers and how much of it is
+   claimed ahead, in MB: one path for *V3DRender pool <MB> reserve <MB>
+   and RISC3D's reason 8, so a machine's settings live in RISC3D's
+   Configure window (saved with its Choices) rather than in programs'
+   launchers. -1 leaves one as it is; ahead 0: none. Before the GPU's
+   first use they're kept for it (and the defaults by RAM aren't
+   applied over them). */
+static int pool_set;
+
+static void
+memory_settings (int kept_mb, int ahead_mb)
+{
+  uint32_t most = inited ? dev->area_pages / 256 : pi4_area_mb;
+  if (kept_mb >= 0)
+    {
+      uint32_t mb = (uint32_t) kept_mb > most ? most : (uint32_t) kept_mb;
+      dev->pool_max = mb * 256;
+      pool_set = 1;
+    }
+  if (ahead_mb >= 0)
+    {
+      dev->pool_reserve = ahead_mb ? (uint32_t) ahead_mb * 256 : V3D_RESERVE_NONE;
+      pool_set = 1;
+    }
+  if (inited)
+    v3d_pool_trim (dev, v3d_pool_keep (dev));
 }
 
 /* (0.44) RISC3D reason 6: struct r3d_stats (r3d_stats.h, RISC3D's) for
@@ -940,6 +968,25 @@ driver_call (regs *r)
       }
     case 7:				/* (0.45) performance counters (flags bit 6) */
       return counters (r);
+    case 8:				/* (0.51) memory settings (flags bit 7) */
+      {
+	/* r1 = 0 read, 1 set: r2 = MB kept for programs' next buffers,
+	   r3 = MB of it claimed ahead (0: none), -1 leaves either. Out:
+	   r0 = kept MB, r1 = ahead MB, r2 = KB kept now, r3 = KB claimed
+	   ahead so far. */
+	if (r->r[1] > 1)
+	  return ERR (err_syntax);
+	if (r->r[1] == 1)
+	  memory_settings ((int) r->r[2], (int) r->r[3]);
+	uint32_t ahead = dev->pool_reserve == V3D_RESERVE_NONE ? 0 : dev->pool_reserve;
+	if (!pool_set && !dev->pool_max)
+	  r->r[0] = 0xFFFFFFFFu, r->r[1] = 0xFFFFFFFFu;	/* the defaults by RAM, at first use */
+	else
+	  r->r[0] = dev->pool_max / 256, r->r[1] = ahead / 256;
+	r->r[2] = dev->pool_pages * 4;
+	r->r[3] = dev->stats.pages_ahead * 4;
+	return 0;
+      }
     case 6:				/* (0.44) statistics (RISC3D 0.12, flags bit 5) */
       r->r[2] = statistics ((uint8_t *) r->r[1], r->r[2]);
       return 0;
@@ -1604,14 +1651,20 @@ gpu_up (void)
      makes about 30 MB of buffers); else 16 kept, 8 ahead. Set before
      v3d_init (which takes the core's defaults where these are 0), and
      not if *V3DRender pool has set them */
-  if (!dev->pool_max)
-    {
-      regs m = {{ 8 | 1 << 8 }};		/* OS_Memory 8: DRAM pages */
-      int big = !swix_regs (OS_Memory, &m) && (m.r[1] >> 8) > 1536;
-      dev->pool_max = big ? 32 * 256 : V3D_POOL_DEFAULT;
-      if (!dev->pool_reserve)
-	dev->pool_reserve = big ? 32 * 256 : V3D_RESERVE_DEFAULT;
-    }
+  {
+    regs m = {{ 8 | 1 << 8 }};		/* OS_Memory 8: DRAM pages */
+    int got = !swix_regs (OS_Memory, &m);
+    int big = got && (m.r[1] >> 8) > 1536;
+    if (!pool_set && !dev->pool_max)
+      {
+	dev->pool_max = big ? 32 * 256 : V3D_POOL_DEFAULT;
+	if (!dev->pool_reserve)
+	  dev->pool_reserve = big ? 32 * 256 : V3D_RESERVE_DEFAULT;
+      }
+    /* (0.51) programs' peaks kept: no more than a quarter of the RAM */
+    if (got)
+      dev->keep_cap = m.r[1] / 4;
+  }
   step ("6 init");
   if (v3d_init (dev))
     {
@@ -1817,11 +1870,7 @@ mod_command (int index, const char *tail, int argc)
 	    tail++;
 	  if (*tail < '0' || *tail > '9')
 	    return ERR (err_syntax);
-	  uint32_t mb = parse_dec (tail);
-	  uint32_t most = inited ? dev->area_pages / 256 : pi4_area_mb;
-	  if (mb > most)
-	    mb = most;
-	  dev->pool_max = mb * 256;
+	  int kept = (int) parse_dec (tail), ahead = -1;
 	  /* (0.48) *V3DRender pool <MB> reserve <MB>: how much of it is
 	     claimed ahead (no more than the pool; 0: none) */
 	  while (*tail >= '0' && *tail <= '9')
@@ -1836,11 +1885,9 @@ mod_command (int index, const char *tail, int argc)
 		tail++;
 	      if (*tail < '0' || *tail > '9')
 		return ERR (err_syntax);
-	      dev->pool_reserve = parse_dec (tail) * 256;
-	      if (!dev->pool_reserve)
-		dev->pool_reserve = V3D_RESERVE_NONE;	/* (0 means the default) */
+	      ahead = (int) parse_dec (tail);
 	    }
-	  v3d_pool_trim (dev, v3d_pool_keep (dev));
+	  memory_settings (kept, ahead);	/* (0.51) as RISC3D's reason 8 */
 	  return 0;
 	}
       /* (0.45) *V3DRender counters [<event> ...|off]: the performance
@@ -2239,8 +2286,14 @@ mod_command (int index, const char *tail, int argc)
       write0 (" KB");
       if (file->reserve)
 	{
-	  write0 (", expects ");		/* (0.49) DRM_IOCTL_RISCOS_RESERVE */
+	  write0 (file->keep_only ? ", keep up to " : ", expects ");	/* (0.49, 0.51) RESERVE */
 	  write_dec (file->reserve * 4);
+	  write0 (" KB");
+	}
+      if (file->peak > file->pages)
+	{
+	  write0 (", most ");		/* (0.51) kept for it up to its peak */
+	  write_dec (file->peak * 4);
 	  write0 (" KB");
 	}
       newline ();

@@ -214,6 +214,9 @@ struct drm_riscos_reserve
   __u32 ready_kb;
 };
 #define DRM_RISCOS_RESERVE_NOW 1u
+/* (0.51) keep only: freed buffers' pages are kept for the program up to
+   bytes, but nothing is claimed ahead for it (NOW is then ignored) */
+#define DRM_RISCOS_RESERVE_KEEP_ONLY 2u
 #define DRM_IOCTL_RISCOS_RESERVE \
   _IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_BASE, 0x05, sizeof (struct drm_riscos_reserve))
 

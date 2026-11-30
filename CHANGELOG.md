@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased (build only)
+## 0.51: memory kept up to each program's own peak; the machine's settings through RISC3D (30 November 2026)
+
+- **Why:**
+  - David Sharp's dhewm3 (Doom 3) paused for about a second every time a big area came into view (each buffer 5.9 ms, 5.5 of it claiming pages). With 16 MB kept, the area's memory had gone back to RISC OS by the next visit, so every visit paid again.
+  - His launcher worked round it with `*V3DRender pool 256`. That's a program calling V3DRender directly, against the rule that programs go through RISC3D, and it does nothing under any other driver.
+  - The owner asked for one general mechanism rather than per-program workarounds.
+- **Kept up to each program's peak, automatically:** while a program has the GPU open, its freed buffers' pages are kept up to the most its buffers have held. A game that comes back to an area finds its own pages again, with nothing to set.
+  - It's no more than the program itself used, and no more than a quarter of the RAM in all.
+  - When the program quits, the kept memory goes back to the setting.
+  - Each file counts its peak; the desktop's own file doesn't count.
+- **`DRM_RISCOS_RESERVE_KEEP_ONLY` (2):** a RESERVE that only raises what's kept for the program, without claiming anything ahead (NOW is then ignored). For a program that knows its size but doesn't want a second's claim at its start.
+- **RISC3D reason 8 (flags bit 7), the memory settings, for RISC3D's Configure window:**
+  - r1 = 0 reads, 1 sets.
+  - Setting: r2 = MB kept, r3 = MB of it claimed ahead (0: none); -1 leaves either.
+  - Out: r0, r1 as set (or -1, -1 before the first use, when the defaults by RAM apply), r2 = KB kept now, r3 = KB claimed ahead so far.
+  - `*V3DRender pool` goes the same way. A setting made before the GPU's first use stands, rather than the RAM defaults replacing it.
+- **Status:** each program shows ", most N KB" (its peak, when above what it holds now), and "keep up to" for a keep-only RESERVE.
+- **Kit 53:** `V3DJob creates <n> <KB> <quiet cs> <reserve MB> <rounds>` makes, frees and makes again.
+- **Build:** the real position check (see "build only" below): 410 GOT entries, 407 moved.
+- **Tests:**
+  - Host `test_051_peak_keep`: a burst kept up to the peak and the cap, the third visit claiming nothing, the desktop's file not counted, keep-only, back to the setting at close. The 0.26 test caps the peak keep; RESERVE's unknown flag is now 4.
+  - Emulator: reason 8 read, set, leave, none, agreeing with `*V3DRender pool`, r1 = 2 refused; registration flags 249.
+
+## Build only (in 0.51)
 
 - **The position check now checks.** Since 0.16, `build.sh`'s second link (at 64 KB, for `common/check-pic.py`) set the base with `--defsym`, which this linker doesn't see in the script's `DEFINED()`. So the second image also came out at 0, and the check compared an image with itself. EtnaRender found it in its copy of the framework (29 Nov 2026).
   - The second link now uses a copy of `module.ld` with the base written in.

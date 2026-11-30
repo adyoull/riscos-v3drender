@@ -1,3 +1,9 @@
+V3DRender 0.51: kit 53
+======================
+Same tests as kit 52; Check, Scale and BOFrag load 0.51. New:
+V3DJob creates <n> <KB> <quiet cs> <reserve MB> <rounds> makes the
+buffers, frees them and makes them again, <rounds> times.
+
 V3DRender 0.50: kit 52
 ======================
 Same tests as kit 51; Check, Scale and BOFrag load 0.50 (free pages
