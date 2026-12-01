@@ -365,6 +365,14 @@ class Pi4(Machine):
             self.callbacks = getattr(self, "callbacks", []) + [(r[0], r[1])]
             self.callbacks_added = getattr(self, "callbacks_added", 0) + 1
             return
+        if base == 0x33:                          # (0.52) OS_UpCall
+            self.upcalls = getattr(self, "upcalls", []) + [(r[0], r[1])]
+            if r[0] == 6 and getattr(self, "upcall_claim", 0):
+                out(0, 0)                         # claimed (UnixLib's)
+            return
+        if base == 0x1B:                          # (0.52) OS_SetCallBack
+            self.setcallbacks = getattr(self, "setcallbacks", 0) + 1
+            return
         if base == 0x5F:                          # (0.26) OS_RemoveCallBack
             self.callbacks = [c for c in getattr(self, "callbacks", []) if c != (r[0], r[1])]
             return
@@ -611,7 +619,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 51 and out[8] != 0, "version 0.51, statistics in r8")
+    check(out[0] == 52 and out[8] != 0, "version 0.52, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -903,6 +911,34 @@ def main():
     m.finish(R["INT_FRDONE"])
     check(m.hal_clears == 2, "and again")
     check(wait(0) == 0, "done")
+    check(not getattr(m, "upcalls", None), "(0.52) sleep off (the default): no UpCall")
+
+    # (0.52) *V3DRender sleep on: UnixLib takes the UpCall, the wait ends
+    # with EINTR; the job finishing sets the poll word and asks for a callback
+    mod.command("V3DRender", "sleep on", 2)
+    ret, _ = ioctl(R["IOCTL_SUBMIT_CL"], cl)
+    m.upcall_claim = 1
+    check(wait(1 << 40) == -4, "(0.52) a sleeping wait UnixLib takes ends with EINTR")
+    ups = getattr(m, "upcalls", [])
+    check(len(ups) == 1 and ups[0][0] == 6 and ups[0][1] % 4 == 0 and m.word(ups[0][1]) == 0,
+          "(0.52) OS_UpCall 6 with a word-aligned poll word, 0 (%s)" % ups)
+    sc = getattr(m, "setcallbacks", 0)
+    m.finish(R["INT_FLDONE"])
+    check(m.word(ups[0][1]) == 1 and getattr(m, "setcallbacks", 0) == sc + 1,
+          "(0.52) a job finishing sets the word and asks for a callback (from the interrupt)")
+    m.finish(R["INT_FRDONE"])
+    check(wait(1 << 40) == 0 and len(m.upcalls) == 1, "(0.52) asked again: done")
+    ret, _ = ioctl(R["IOCTL_SUBMIT_CL"], cl)
+    m.upcall_claim = 0
+    m.finish(R["INT_FLDONE"])
+    m.finish(R["INT_FRDONE"])
+    check(wait(1 << 40) == 0, "(0.52) nobody takes it: the usual wait")
+    m.output = ""
+    mod.command("V3DRender", "", 0)
+    check("Sleeping waits:        on; " in m.output and " asked, 1 taken" in m.output,
+          "(0.52) *V3DRender shows the sleeping waits")
+    mod.command("V3DRender", "sleep off", 2)
+    m.upcalls = []
     ret, _ = ioctl(R["IOCTL_WAIT_BO"], struct.pack("<IIQ", handle, 0, 0))
     check(ret == 0, "WAIT_BO")
     ret, _ = ioctl(R["IOCTL_GEM_CLOSE"], struct.pack("<II", handle, 0))
@@ -1056,9 +1092,10 @@ def main():
 
     m.output = ""
     err = mod.command("V3DRender")
-    check(err is None and "Render jobs:           3" in m.output, "*V3DRender")
-    check(m.word(stats_addr + 4 * 1) == 3 and m.word(stats_addr + 4 * 5) == 6,
-          "the statistics block: 3 render jobs, 6 interrupts")
+    # (0.52: two more frames, for the sleeping waits)
+    check(err is None and "Render jobs:           5" in m.output, "*V3DRender")
+    check(m.word(stats_addr + 4 * 1) == 5 and m.word(stats_addr + 4 * 5) == 10,
+          "the statistics block: 5 render jobs, 10 interrupts")
     print("  " + m.output.replace("\n", "\n  ").rstrip())
 
     check(getattr(m, "domain_sets", None) == [1], "the firmware's V3D domain turned on at load (0.08)")
@@ -2332,7 +2369,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.51: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.52: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

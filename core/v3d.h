@@ -188,6 +188,9 @@ struct v3d_stats
   /* (0.40) cleans and invalidates not done, as promised at an import */
   uint32_t cache_skipped;
   uint32_t pages_ahead;			/* (0.48) was pad4: claimed ahead, for the reserve */
+  /* (0.52) waits that asked UnixLib to run other threads (UpCall 6),
+     and how many it took (the request then ended with EINTR) */
+  uint32_t sleeps_asked, sleeps_claimed;
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -275,6 +278,14 @@ struct v3d_dev
   uint8_t sync_file_used[V3D_MAX_SYNC_FILES];
 
   struct v3d_stats stats;
+  /* (0.52) sleeping waits (OS_UpCall 6, UnixLib's threads): a poll word
+     per file, set when any job finishes (or the wait's deadline passes,
+     or the file closes) while the file is marked as sleeping */
+  int sleep_on;				/* *V3DRender sleep on|off (off by default) */
+  int sleepers;				/* files marked */
+  uint8_t sleeping[V3D_MAX_FILES];
+  int64_t sleep_deadline[V3D_MAX_FILES];
+  volatile uint32_t poll[V3D_MAX_FILES];
   int dumped;				/* the first hang's dump is taken */
   int reset_asked;			/* v3d_cancel_all's reset (0.10): for the log */
   int hold;				/* (0.23) pages are moving: start no job */
@@ -414,8 +425,16 @@ void v3d_job_done (struct v3d_dev *v3d, int q, int failed);	/* interrupts off */
 struct v3d_job *v3d_job_alloc (struct v3d_dev *v3d);
 void v3d_push_job (struct v3d_dev *v3d, struct v3d_job *job);
 void v3d_service (struct v3d_dev *v3d);	/* interrupts on, not in an interrupt */
+void v3d_sleep_wake (struct v3d_dev *v3d, int file);
+void v3d_sleep_deadlines (struct v3d_dev *v3d);
 int v3d_wait_fences (struct v3d_dev *v3d, const struct v3d_fence *f, int n,
 		     int all, int64_t deadline_ns, int *first);
+/* (0.52) the same, for a wait a program asked for on its file: may ask
+   the platform to run the program's other threads (plat_sleep), and
+   then ends with -V3D_EINTR, to be asked again */
+int v3d_wait_fences_file (struct v3d_dev *v3d, int file,
+			  const struct v3d_fence *f, int n, int all,
+			  int64_t deadline_ns, int *first);
 int v3d_idle (struct v3d_dev *v3d);
 void v3d_gpu_reset_now (struct v3d_dev *v3d);
 int64_t v3d_now_ns (void);

@@ -6,7 +6,7 @@ runs in the program and sends its work to V3DRender, as it sends it to
 Linux's v3d driver through a DRM device. RISC3D lists V3DRender as the
 machine's 3D driver.
 
-**Version 0.51, 30 November 2026.** Tested on a Raspberry Pi 4 under native
+**Version 0.52, 1 December 2026.** Tested on a Raspberry Pi 4 under native
 RISC OS 5:
 
 - Mesa's v3d driver (Mesa 26.1.6, through riscos-mesa) draws with it:
@@ -43,6 +43,9 @@ RISC OS 5:
   each on a Pi with more than 1.5 GB); a program can say how much it
   will make, and have it claimed at its start (0.49); a program's freed
   memory is kept up to its own peak while it runs (0.51).
+- GPU waits that can let a program's other threads run, through
+  UnixLib (`*V3DRender sleep on`, off by default until UnixLib's handler
+  is released) (0.52).
 - Statistics and the GPU's performance counters for RISC3D's
   !RISC3DStats (0.44 to 0.46); `*V3DRender counters` from the command
   line. The Pi 4's shading rate measured with them (0.47).

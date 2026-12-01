@@ -226,6 +226,24 @@ sim_finish (int q)
   v3d_irq (dev);
 }
 
+/* (0.52) the UpCall 6 handler: 0 none, 1 UnixLib (takes it, back at
+   once), 2 a sleeper (TaskWindow: the GPU finishes, then back) */
+static int sleep_mode, sleep_calls, wakes;
+static volatile uint32_t *sleep_word;
+static void sim_finish (int q);
+int
+plat_sleep (volatile uint32_t *word)
+{
+  sleep_calls++;
+  sleep_word = word;
+  if (sleep_mode == 2)
+    for (int q = 0; q < V3D_HW_QUEUES; q++)
+      if (busy[q])
+	sim_finish (q);
+  return sleep_mode != 0;
+}
+void plat_wake (void) { wakes++; }
+
 void
 plat_wait (void)
 {
@@ -1614,6 +1632,96 @@ test_049_reserve_ioctl (void)
 
 /* (0.51) freed pages kept for a program up to its own peak; RESERVE's
    keep-only form */
+/* (0.52) waits that let UnixLib run other threads (OS_UpCall 6) */
+static void
+test_052_sleep (void)
+{
+  setup (42);
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  int f = v3d_open (dev, 1);
+  uint32_t out = syncobj (f, 0);
+  struct drm_v3d_submit_cl s = { .rcl_start = 5, .rcl_end = 6, .out_sync = out };
+  struct drm_syncobj_wait sw = { .handles = (uintptr_t) &out, .timeout_nsec = INT64_MAX,
+				 .count_handles = 1, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL };
+  /* off (the default): no UpCall, the wait waits */
+  sleep_calls = 0;
+  sleep_mode = 1;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  auto_finish = 1;
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == 0 && sleep_calls == 0);
+  auto_finish = 0;
+  /* on, UnixLib takes it: EINTR, the file stays marked, its word 0 */
+  dev->sleep_on = 1;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR);
+  CHECK (sleep_calls == 1 && sleep_word == &dev->poll[f] && *sleep_word == 0);
+  CHECK (dev->sleeping[f] && dev->sleepers == 1);
+  CHECK (dev->stats.sleeps_asked == 1 && dev->stats.sleeps_claimed == 1);
+  /* the job finishes: the word is set, the file unmarked, a wake asked */
+  int w0 = wakes;
+  sim_finish (V3D_RENDER);
+  CHECK (*sleep_word == 1 && !dev->sleeping[f] && dev->sleepers == 0 && wakes == w0 + 1);
+  /* asked again: done */
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == 0 && sleep_calls == 1);
+  CHECK (dev->sleepers == 0);
+  /* WAIT_BO with a timeout: EINTR, the time counted down */
+  uint32_t bo = bo_new (f, 4096, 0);
+  struct drm_v3d_submit_cl s2 = { .rcl_start = 5, .rcl_end = 6,
+				  .bo_handles = (uintptr_t) &bo, .bo_handle_count = 1 };
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s2) == 0);
+  struct drm_v3d_wait_bo wb = { .handle = bo, .timeout_ns = 1000000000 };
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_WAIT_BO, &wb) == -V3D_EINTR);
+  CHECK (wb.timeout_ns <= 1000000000 && wb.timeout_ns > 900000000);
+  /* the deadline passes while asleep: the ticker sets the word */
+  now_cs += 200;
+  w0 = wakes;
+  v3d_sleep_deadlines (dev);
+  CHECK (dev->poll[f] == 1 && !dev->sleeping[f] && wakes == w0 + 1);
+  /* a timeout of 0 never sleeps */
+  int c0 = sleep_calls;
+  wb.timeout_ns = 0;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_WAIT_BO, &wb) == -V3D_ETIME && sleep_calls == c0);
+  /* a handler that sleeps itself (TaskWindow): back with the job done */
+  sleep_mode = 2;
+  wb.timeout_ns = 1000000000;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_WAIT_BO, &wb) == 0 && sleep_calls == c0 + 1);
+  CHECK (dev->sleepers == 0);
+  /* nobody takes it: the usual wait */
+  sleep_mode = 0;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  auto_finish = 1;
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == 0 && sleep_calls > c0 + 1);
+  auto_finish = 0;
+  CHECK (dev->sleepers == 0);
+  /* the sync-file wait: the time left after EINTR */
+  sleep_mode = 1;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  struct drm_syncobj_handle sh = { .handle = out,
+				   .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE };
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh) == 0 && sh.fd > 0);
+  struct drm_riscos_sync_file sf = { .fd = sh.fd, .timeout_ms = 1000 };
+  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_SYNC_FILE_WAIT, &sf) == -V3D_EINTR);
+  CHECK (sf.timeout_ms <= 1000 && sf.timeout_ms > 900);
+  /* PRESENT's and other internal waits never sleep */
+  struct v3d_fence never = { V3D_RENDER, dev->emitted[V3D_RENDER] };
+  c0 = sleep_calls;
+  CHECK (v3d_wait_fences (dev, &never, 1, 1, 0, 0) == -V3D_ETIME && sleep_calls == c0);
+  /* closing the file: no one sleeps on it */
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR && dev->sleeping[f]);
+  volatile uint32_t *word = &dev->poll[f];
+  sim_finish (V3D_RENDER);
+  *word = 0;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR && dev->sleeping[f]);
+  auto_finish = 1;
+  v3d_close (dev, f);
+  auto_finish = 0;
+  CHECK (*word == 1 && dev->sleepers == 0);
+  sleep_mode = 0;
+  dev->sleep_on = 0;
+  teardown ();
+}
+
 static void
 test_051_peak_keep (void)
 {
@@ -3185,6 +3293,7 @@ main (void)
   test_048_reserve ();
   test_049_reserve_ioctl ();
   test_051_peak_keep ();
+  test_052_sleep ();
   test_030_tables ();
   test_031_present ();
   test_038_scale ();

@@ -40,6 +40,12 @@ uint64_t plat_time_ns (void);		/* (0.13) a finer one, for busy times; interrupts
 void plat_barrier (void);		/* the CPU's writes are in memory */
 unsigned plat_irq_off (void);
 void plat_irq_restore (unsigned state);
+/* (0.52) asks whoever runs this program's threads to run others until
+   *word isn't 0 (OS_UpCall 6): 1 if it was taken (then end the call
+   with EINTR), 0 if not; and asks for that to be looked at soon (from
+   the interrupt: OS_SetCallBack) */
+int plat_sleep (volatile uint32_t *word);
+void plat_wake (void);
 void plat_wait (void);			/* until an interrupt, or a moment */
 void *plat_alloc (size_t bytes);	/* zeroed; not with interrupts off */
 void plat_free (void *p);

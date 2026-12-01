@@ -140,6 +140,14 @@ v3d_close (struct v3d_dev *v3d, int f)
   if (!v3d_file_valid (v3d, f))
     return;
   v3d_service (v3d);
+  /* (0.52) no thread sleeps on a closed file */
+  {
+    unsigned s = plat_irq_off ();
+    if (v3d->sleeping[f])
+      v3d_sleep_wake (v3d, f);
+    v3d->poll[f] = 1;
+    plat_irq_restore (s);
+  }
   struct v3d_file *file = &v3d->files[f];
   for (uint32_t h = 1; h < file->nhandles; h++)
     if (file->handles[h])
@@ -290,7 +298,7 @@ wait_bo (struct v3d_dev *v3d, int f, struct drm_v3d_wait_bo *args)
   int64_t timeout = (int64_t) (args->timeout_ns > (uint64_t) INT64_MAX
 			       ? INT64_MAX : args->timeout_ns);
   int64_t deadline = timeout >= INT64_MAX - start ? INT64_MAX : start + timeout;
-  int ret = v3d_wait_fences (v3d, fences, V3D_NQ, 1, deadline, 0);
+  int ret = v3d_wait_fences_file (v3d, f, fences, V3D_NQ, 1, deadline, 0);
   /* Decrement the user's timeout, in case we got interrupted such that
      the ioctl will be restarted. */
   int64_t delta = v3d_now_ns () - start;
@@ -782,7 +790,7 @@ syncobj_wait (struct v3d_dev *v3d, int f, struct drm_syncobj_wait *args)
 	fences[i] = s->f;
     }
   int first;
-  int ret = v3d_wait_fences (v3d, fences, (int) args->count_handles,
+  int ret = v3d_wait_fences_file (v3d, f, fences, (int) args->count_handles,
 			     (args->flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0,
 			     args->timeout_nsec, &first);
   if (ret == 0)
@@ -847,7 +855,7 @@ syncobj_handle (struct v3d_dev *v3d, int f, struct drm_syncobj_handle *args, int
 }
 
 static int
-sync_file (struct v3d_dev *v3d, struct drm_riscos_sync_file *args, int wait)
+sync_file (struct v3d_dev *v3d, int f, struct drm_riscos_sync_file *args, int wait)
 {
   int i = args->fd - 1;
   if (i < 0 || i >= V3D_MAX_SYNC_FILES || !v3d->sync_file_used[i])
@@ -857,10 +865,18 @@ sync_file (struct v3d_dev *v3d, struct drm_riscos_sync_file *args, int wait)
       v3d->sync_file_used[i] = 0;
       return 0;
     }
+  int64_t start = v3d_now_ns ();
   int64_t deadline = args->timeout_ms < 0 ? INT64_MAX
-		     : v3d_now_ns () + (int64_t) args->timeout_ms * 1000000;
-  int ret = v3d_wait_fences (v3d, &v3d->sync_files[i], 1, 1, deadline, 0);
+		     : start + (int64_t) args->timeout_ms * 1000000;
+  int ret = v3d_wait_fences_file (v3d, f, &v3d->sync_files[i], 1, 1, deadline, 0);
   args->signalled = ret == 0;
+  /* (0.52) asked again after EINTR with the same block: the time left */
+  if (ret == -V3D_EINTR && args->timeout_ms > 0)
+    {
+      /* (ns >> 20: about ms, a little under; no 64-bit division here) */
+      int64_t ms = (int64_t) ((uint64_t) (v3d_now_ns () - start) >> 20);
+      args->timeout_ms = ms >= args->timeout_ms ? 0 : args->timeout_ms - (int32_t) ms;
+    }
   return ret;
 }
 
@@ -952,8 +968,8 @@ v3d_ioctl (struct v3d_dev *v3d, int f, uint32_t request, void *arg)
   else if (type == DRM_RISCOS_BASE)
     switch (nr)
       {
-      case 0x00: ret = sync_file (v3d, &a.sync_file, 1); break;
-      case 0x01: ret = sync_file (v3d, &a.sync_file, 0); break;
+      case 0x00: ret = sync_file (v3d, f, &a.sync_file, 1); break;
+      case 0x01: ret = sync_file (v3d, f, &a.sync_file, 0); break;
       case 0x02: ret = import_memory (v3d, f, &a.import_memory); break;
       case 0x03: ret = file_stats (v3d, f, &a.file_stats); break;
       case 0x04:

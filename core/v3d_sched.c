@@ -58,6 +58,66 @@ retire (struct v3d_dev *v3d, struct v3d_job *job)
   v3d->stats.jobs[job->q]++;
   job->next = v3d->retired;
   v3d->retired = job;
+  if (v3d->sleepers)
+    v3d_sleep_wake (v3d, -1);		/* (0.52) any job: fences may be shared */
+}
+
+/* (0.52) Interrupts off. Sets the poll word of a sleeping file (or of
+   every one, file -1) and unmarks it. */
+void
+v3d_sleep_wake (struct v3d_dev *v3d, int file)
+{
+  int woke = 0;
+  for (int f = 0; f < V3D_MAX_FILES; f++)
+    if ((file < 0 || f == file) && v3d->sleeping[f])
+      {
+	v3d->sleeping[f] = 0;
+	v3d->sleepers--;
+	v3d->poll[f] = 1;
+	woke = 1;
+      }
+  if (woke)
+    plat_wake ();
+}
+
+/* (0.52) From the ticker, interrupts off: wakes sleeping files whose
+   wait has passed its deadline. */
+void
+v3d_sleep_deadlines (struct v3d_dev *v3d)
+{
+  if (!v3d->sleepers)
+    return;
+  int64_t now = v3d_now_ns ();
+  for (int f = 0; f < V3D_MAX_FILES; f++)
+    if (v3d->sleeping[f] && v3d->sleep_deadline[f] != INT64_MAX
+	&& now >= v3d->sleep_deadline[f])
+      v3d_sleep_wake (v3d, f);
+}
+
+static void
+sleep_mark (struct v3d_dev *v3d, int file, int64_t deadline_ns)
+{
+  unsigned s = plat_irq_off ();
+  v3d->poll[file] = 0;
+  if (!v3d->sleeping[file])
+    {
+      v3d->sleeping[file] = 1;
+      v3d->sleepers++;
+    }
+  v3d->sleep_deadline[file] = deadline_ns;
+  plat_irq_restore (s);
+}
+
+static void
+sleep_unmark (struct v3d_dev *v3d, int file)
+{
+  unsigned s = plat_irq_off ();
+  if (v3d->sleeping[file])
+    {
+      v3d->sleeping[file] = 0;
+      v3d->sleepers--;
+    }
+  plat_irq_restore (s);
 }
 
 /* Interrupts off. */
@@ -390,29 +450,76 @@ v3d_now_ns (void)
 /* Waits until all (or, all = 0, any) of the fences are done, or the
    deadline passes (INT64_MAX: never; 0 or past: just look). 0 or
    -V3D_ETIME; *first = the first done, for "any". */
+static int
+fences_done (struct v3d_dev *v3d, const struct v3d_fence *f, int n, int all,
+	     int *first)
+{
+  int done = 0, firstdone = -1;
+  for (int i = 0; i < n; i++)
+    if (v3d_fence_done (v3d, f[i]))
+      {
+	done++;
+	if (firstdone < 0)
+	  firstdone = i;
+      }
+  if (first)
+    *first = firstdone < 0 ? 0 : firstdone;
+  return all ? done == n : (done > 0 || n == 0);
+}
+
+int
+v3d_wait_fences_file (struct v3d_dev *v3d, int file,
+		      const struct v3d_fence *f, int n, int all,
+		      int64_t deadline_ns, int *first)
+{
+  int may_sleep = file >= 0 && file < V3D_MAX_FILES && v3d->sleep_on;
+  for (;;)
+    {
+      v3d_service (v3d);
+      /* (0.52) marked before looking, so a job finishing from here on
+	 sets the word */
+      if (may_sleep)
+	sleep_mark (v3d, file, deadline_ns);
+      if (fences_done (v3d, f, n, all, first))
+	{
+	  if (may_sleep)
+	    sleep_unmark (v3d, file);
+	  return 0;
+	}
+      if (deadline_ns != INT64_MAX && v3d_now_ns () >= deadline_ns)
+	{
+	  if (may_sleep)
+	    sleep_unmark (v3d, file);
+	  return -V3D_ETIME;
+	}
+      if (may_sleep)
+	{
+	  v3d->stats.sleeps_asked++;
+	  if (plat_sleep (&v3d->poll[file]))
+	    {
+	      v3d->stats.sleeps_claimed++;
+	      /* A handler that slept here itself (TaskWindow) comes back
+		 with the word set: look again. UnixLib's comes back at
+		 once: the file stays marked, so the word is set when a
+		 job finishes, and the program asks again. */
+	      v3d_service (v3d);
+	      if (fences_done (v3d, f, n, all, first))
+		{
+		  sleep_unmark (v3d, file);
+		  return 0;
+		}
+	      return -V3D_EINTR;
+	    }
+	}
+      plat_wait ();
+    }
+}
+
 int
 v3d_wait_fences (struct v3d_dev *v3d, const struct v3d_fence *f, int n,
 		 int all, int64_t deadline_ns, int *first)
 {
-  for (;;)
-    {
-      v3d_service (v3d);
-      int done = 0, firstdone = -1;
-      for (int i = 0; i < n; i++)
-	if (v3d_fence_done (v3d, f[i]))
-	  {
-	    done++;
-	    if (firstdone < 0)
-	      firstdone = i;
-	  }
-      if (first)
-	*first = firstdone < 0 ? 0 : firstdone;
-      if (all ? done == n : (done > 0 || n == 0))
-	return 0;
-      if (deadline_ns != INT64_MAX && v3d_now_ns () >= deadline_ns)
-	return -V3D_ETIME;
-      plat_wait ();
-    }
+  return v3d_wait_fences_file (v3d, -1, f, n, all, deadline_ns, first);
 }
 
 int

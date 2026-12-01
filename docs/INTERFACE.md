@@ -328,6 +328,21 @@ a program has jobs queued or running, it is left to the CPU.
 - **`DRM_RISCOS_RESERVE_KEEP_ONLY` (2, 0.51):** `bytes` only raises what's kept for the program when it frees buffers; nothing is claimed ahead for it, and NOW is ignored.
 - **Without any RESERVE (0.51):** a program's freed pages are kept up to the most its buffers have held, while it has the GPU open (no more than a quarter of the RAM in all).
 
+## Waits that let other threads run: OS_UpCall 6 (0.52)
+
+With `*V3DRender sleep on` (off by default), SYNCOBJ_WAIT, WAIT_BO and the sync-file wait (`'R'` SYNC_FILE_WAIT) make `OS_UpCall 6` (UpCall_Sleep) when the work isn't done:
+- **The UpCall:** r0 = 6, r1 = a poll word, from SVC mode with interrupts on. Never from GraphicsV, a callback or an interrupt.
+  - The word is one per V3DRender file, in V3DRender's RMA, word-aligned, valid while the file is open.
+  - V3DRender sets it to 1 when any job finishes while the file waits, when the wait's deadline passes (within 5 cs), and when the file closes. On setting it from the interrupt it calls `OS_SetCallBack`.
+  - V3DRender clears it itself, at the start of each wait. A handler mustn't.
+- **Claimed (r0 = 0 on return):** if the work is done by then, the request succeeds. Otherwise it ends with -EINTR (r0 = -4 from V3DRender_Ioctl, passed through by RISC3D), and the program asks again with the same arguments:
+  - SYNCOBJ_WAIT: the deadline is absolute.
+  - WAIT_BO: `timeout_ns` is counted down on return.
+  - The sync-file wait: `timeout_ms` is counted down after EINTR.
+  - libdrm in riscos-mesa 20.3.5-27test11 and later asks again on EINTR and EAGAIN.
+- **Not claimed:** the wait goes on as before (WFI until the next interrupt).
+- **Never sleep:** V3DRender's own waits (PRESENT's slots, job slots, closing, the desktop's 2D). They are mid-operation.
+
 ## RISC3D reason 8: settings (0.51, RISC3D 0.14's shape)
 
 V3DRender registers with flags bit 7 and answers driver reason 8, a list of named settings that RISC3D 0.14's Configure page shows and saves (`RISC3D$V3DRender$<key>` in Choices:RISC3D.Settings), applied at registration. All values are signed 32-bit integers; -1 means "not set: the driver's default".

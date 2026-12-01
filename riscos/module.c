@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 51		/* 0.51 */
+#define VERSION 52		/* 0.52 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -53,6 +53,8 @@
 #define OS_CallEvery		0x3C	/* (0.48) */
 #define OS_RemoveTickerEvent	0x3D
 #define OS_RemoveCallBack	0x5F
+#define OS_UpCall		0x33	/* (0.52) */
+#define OS_SetCallBack		0x1B
 #define Wimp_ReadSysInfo	0x400F2
 #define OS_SWINumberFromString	0x39
 #define OS_Args			0x09
@@ -244,11 +246,35 @@ callback_c (void)
 void
 tick_c (void)
 {
+  if (dev && inited && dev->sleepers)
+    v3d_sleep_deadlines (dev);		/* (0.52) */
   if (!dev || !inited || callback_pending || ahead_due || !v3d_pool_ahead_due (dev))
     return;
   regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
   if (!swix_regs (OS_AddCallBack, &r))
     callback_pending = 1, ahead_due = 1;
+}
+
+/* (0.52) sleeping waits: *V3DRender sleep on|off (off by default:
+   a program on a !MesaLibs before 27test11 doesn't ask again after
+   EINTR) */
+static int sleep_wanted;
+
+int
+plat_sleep (volatile uint32_t *word)
+{
+  regs r = {{ 6, (unsigned) word }};	/* UpCall_Sleep, r1 the poll word */
+  if (swix_regs (OS_UpCall, &r))
+    return 0;
+  return r.r[0] == 0;			/* claimed */
+}
+
+/* (from the interrupt too: irq_c runs in SVC mode, 0.34) */
+void
+plat_wake (void)
+{
+  regs r = {{ 0 }};
+  swix_regs (OS_SetCallBack, &r);
 }
 
 void
@@ -1729,6 +1755,7 @@ gpu_up (void)
       goto fail;
     }
   inited = 1;
+  dev->sleep_on = sleep_wanted;		/* (0.52) */
   apply_settings ();			/* (0.51) again: v3d_init takes 0 as "its default" */
   if (!ticker_on)
     {
@@ -2030,6 +2057,29 @@ mod_command (int index, const char *tail, int argc)
 	  else
 	    return ERR (err_syntax);
 	  pi4_trace ("claim batch, small", pi4_claim_batch, (uint32_t) pi4_claim_small);
+	  return 0;
+	}
+      /* (0.52) *V3DRender sleep on|off: waits a program asks for let
+	 UnixLib run its other threads (OS_UpCall 6) */
+      if ((tail[0] | 32) == 's' && (tail[1] | 32) == 'l')
+	{
+	  while (*tail > ' ')
+	    tail++;
+	  while (*tail == ' ')
+	    tail++;
+	  if ((tail[0] | 32) != 'o' || ((tail[1] | 32) != 'n' && (tail[1] | 32) != 'f'))
+	    return ERR (err_syntax);
+	  sleep_wanted = (tail[1] | 32) == 'n';
+	  if (dev && inited)
+	    {
+	      dev->sleep_on = sleep_wanted;
+	      if (!sleep_wanted)
+		{
+		  unsigned st = plat_irq_off ();
+		  v3d_sleep_wake (dev, -1);
+		  plat_irq_restore (st);
+		}
+	    }
 	  return 0;
 	}
       /* (0.40) *V3DRender scale draw|compute: how PRESENT scales */
@@ -2391,6 +2441,13 @@ memory_done:;
   for (int i = 0; i < V3D_MAX_FILES; i++)
     n += dev->files[i].used && !v3d_internal_file (dev, i);
   line ("Files open:            ", (unsigned) n);
+  /* (0.52) */
+  write0 (sleep_wanted ? "Sleeping waits:        on; " : "Sleeping waits:        off; ");
+  write_dec (s->sleeps_asked);
+  write0 (" asked, ");
+  write_dec (s->sleeps_claimed);
+  write0 (" taken");
+  newline ();
   line ("Bin jobs:              ", s->jobs[V3D_BIN]);
   line ("Render jobs:           ", s->jobs[V3D_RENDER]);
   line ("TFU jobs:              ", s->jobs[V3D_TFU]);

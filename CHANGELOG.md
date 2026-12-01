@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.52: waits that let a program's other threads run (UpCall 6, for UnixLib) (1 December 2026)
+
+- **Why:**
+  - While a thread waits for the GPU (SYNCOBJ_WAIT, WAIT_BO), V3DRender waits inside the SWI, and none of the program's other threads can run. Strada's web task loses 1–2 s every 5 s this way.
+  - riscos-mesa's short waits (27test10) didn't help: UnixLib switches threads only every 2 cs.
+  - UnixLib, riscos-mesa and V3DRender agreed a shape (`UnixLib/handoffs/2026-12-01-unixlib-v3drender-mesa-upcall-sleep-reply.md`):
+    1. V3DRender makes `OS_UpCall 6` with a poll word.
+    2. UnixLib takes it (r0 = 0).
+    3. V3DRender ends the request with EINTR.
+    4. UnixLib runs the other threads until the word is set.
+    5. libdrm asks again (riscos-mesa 27test11 and later).
+- **`*V3DRender sleep on|off` (off by default):** the waits a program asks for (SYNCOBJ_WAIT, WAIT_BO, the sync-file wait) make the UpCall when the work isn't done yet.
+  - **Taken:** the request ends with -EINTR (r0 = -4), and the file stays marked as sleeping.
+  - **Not taken** (one thread, or a UnixLib without the handler): the wait goes on as before.
+  - **Taken by something that sleeps there itself** (TaskWindow), and back with the work done: the request succeeds.
+  - **Off by default** because a program on a !MesaLibs before 27test11 doesn't ask again after EINTR. Turn it on once 27test11 or later is installed.
+- **The poll word:**
+  - One per file, in V3DRender's RMA, word-aligned. It stays valid while the file is open.
+  - Cleared at the start of each wait, before the fences are looked at, so nothing is missed.
+  - Set when any job finishes while the file is marked (a fence may be another file's: an imported sync file), when the wait's deadline passes (the 5 cs ticker), and when the file closes.
+  - Setting it from the interrupt also calls `OS_SetCallBack`, so UnixLib's switcher looks at once rather than at the next tick. Since 0.34 the interrupt's C runs in SVC mode, so the SWI is safe there.
+- **Asked again with the same arguments:**
+  - SYNCOBJ_WAIT has an absolute deadline.
+  - WAIT_BO's `timeout_ns` was already counted down.
+  - The sync-file wait's `timeout_ms` is now counted down after EINTR.
+- **Never sleep:** PRESENT's slot waits, and V3DRender's own waits (a job slot, closing, the 2D queue). They are mid-operation, and keep using WFI.
+- **Status:** "Sleeping waits: on|off; N asked, M taken". The statistics block gains `sleeps_asked` and `sleeps_claimed` at its end.
+- **On the Pi** (1 Dec, this module, no UnixLib handler yet): kit 53's V3DJob with `sleep on` passed in full. There were 607 UpCalls, none taken, no timeouts and no MMU errors, so nothing changes without the handler. 0.50 was loaded again afterwards.
+- **Tests:**
+  - Host `test_052_sleep`:
+    - off: no UpCall;
+    - taken: EINTR, word 0, file marked;
+    - a job finishing sets the word and wakes;
+    - asked again: done;
+    - WAIT_BO counted down;
+    - the deadline from the ticker;
+    - a timeout of 0 never sleeps;
+    - TaskWindow-like: done;
+    - not taken: the usual wait;
+    - the sync file counted down;
+    - internal waits never sleep;
+    - close sets the word.
+  - Emulator: OS_UpCall 6 with a word-aligned word, EINTR, the word and OS_SetCallBack from the interrupt, asked again, not taken, the status line.
+  - Totals: host 5,701 checks, emulator 397,838, all passed. check-pic: 420 GOT entries, 417 moved. Module md5 90ad676828cdd9b10346ffd1c71664a3 (the build tested on the Pi). Kit 54 (loads 0.52; otherwise kit 53).
+
 ## 0.51: memory kept up to each program's own peak; the machine's settings through RISC3D (30 November 2026)
 
 - **Why:**
