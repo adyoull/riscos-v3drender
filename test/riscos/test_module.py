@@ -711,27 +711,50 @@ def main():
         check(not v and o[2] == need and struct.unpack_from("<I", bytes(m.uc.mem_read(B, 288)), 280)[0] == 0
               and struct.unpack_from("<I", bytes(m.uc.mem_read(B, 8)), 4)[0] == 288,
               "(0.44) reason 6 without room for the client: the block, nclients 0, size 288")
-        # (0.51) reason 8: the memory settings, for RISC3D's Configure window
+        # (0.51) reason 8: settings, as RISC3D 0.14 asked: named, -1 = the default
         def drv(reason, regs):
             regs = dict(regs)
             regs.update({0: reason, 12: d["r12"]})
             o, v, _ = m.call(d["entry"], regs)
             return o, v
-        o, e = drv(8, {1: 0})
-        check(not e and o[0] == 32 and o[1] == 32, "(0.51) reason 8 reads 32 MB kept, 32 ahead (%s)" % o[:4])
-        o, e = drv(8, {1: 1, 2: 64, 3: 0xFFFFFFFF})
-        check(not e and o[0] == 64 and o[1] == 32, "(0.51) sets kept to 64, ahead left (%s)" % o[:2])
+        o, e = drv(8, {1: 0, 2: 0})
+        check(not e and m.cstr(o[0]) == "keep" and m.cstr(o[1]) == "Memory kept for programs"
+              and m.cstr(o[2]) == "MB" and o[3] == 0 and o[4] >= 256 and o[5] == 0xFFFFFFFF and o[6] == 32,
+              "(0.51) reason 8 describes keep: not set, 32 in use (%s %s)" % (m.cstr(o[0]), o[3:7]))
+        o, e = drv(8, {1: 0, 2: 1})
+        check(not e and m.cstr(o[0]) == "ahead" and o[5] == 0xFFFFFFFF and o[6] == 32,
+              "(0.51) and ahead (%s %s)" % (m.cstr(o[0]), o[5:7]))
+        o, e = drv(8, {1: 0, 2: 2})
+        check(not e and o[0] == 0, "(0.51) past the last: r0 = 0")
+        K = SCRATCH + 0x7000
+        m.uc.mem_write(K, b"keep\0")
+        o, e = drv(8, {1: 1, 2: K, 3: 64})
+        check(not e and o[0] == 64, "(0.51) set keep 64: in use 64 (%s)" % o[0])
         m.output = ""
         mod.command("V3DRender")
-        check("(up to 65536, kept between programs too); claimed ahead: 32768 KB" in m.output,
-              "(0.51) *V3DRender shows reason 8's setting")
-        o, e = drv(8, {1: 1, 2: 0xFFFFFFFF, 3: 0})
-        check(not e and o[0] == 64 and o[1] == 0, "(0.51) ahead 0: none (%s)" % o[:2])
+        check("(up to 65536, kept between programs too)" in m.output, "(0.51) *V3DRender shows it")
+        o, e = drv(8, {1: 0, 2: 0})
+        check(o[5] == 64 and o[6] == 64, "(0.51) described as set: %s" % (o[5:7],))
+        o, e = drv(8, {1: 1, 2: K, 3: 0xFFFFFFFF})
+        check(not e and o[0] == 32, "(0.51) -1: the default again (%s)" % o[0])
+        m.uc.mem_write(K, b"ahead\0")
+        o, e = drv(8, {1: 1, 2: K, 3: 0})
+        check(not e and o[0] == 0, "(0.51) ahead 0: none")
         mod.command("V3DRender", "pool 32 reserve 32", 4)
-        o, e = drv(8, {1: 0})
-        check(o[0] == 32 and o[1] == 32, "(0.51) *V3DRender pool and reason 8 agree")
+        o, e = drv(8, {1: 0, 2: 1})
+        check(o[5] == 32 and o[6] == 32, "(0.51) *V3DRender pool and reason 8 are the same settings")
+        mod.command("V3DRender", "pool 40", 2)
+        o, e = drv(8, {1: 0, 2: 1})
+        check(o[5] == 32, "(0.51) pool <MB> alone leaves ahead as it was")
+        m.uc.mem_write(K, b"speed\0")
+        o, e = drv(8, {1: 1, 2: K, 3: 1})
+        check(bool(e), "(0.51) an unknown key: an error")
+        m.uc.mem_write(K, b"keep\0")
+        o, e = drv(8, {1: 1, 2: K, 3: 1 << 20})
+        check(bool(e), "(0.51) out of range: an error")
         o, e = drv(8, {1: 2})
         check(bool(e), "(0.51) reason 8, r1 = 2: an error")
+        mod.command("V3DRender", "pool 32 reserve 32", 4)
         # (0.45) reason 7: the performance counters (selected by a Wimp task)
         m.task = 0x4A5B0001
         o, v, _ = m.call(d["entry"], {0: 7, 1: 0, 2: 0, 12: d["r12"]})

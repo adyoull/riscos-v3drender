@@ -11,17 +11,26 @@
   - When the program quits, the kept memory goes back to the setting.
   - Each file counts its peak; the desktop's own file doesn't count.
 - **`DRM_RISCOS_RESERVE_KEEP_ONLY` (2):** a RESERVE that only raises what's kept for the program, without claiming anything ahead (NOW is then ignored). For a program that knows its size but doesn't want a second's claim at its start.
-- **RISC3D reason 8 (flags bit 7), the memory settings, for RISC3D's Configure window:**
-  - r1 = 0 reads, 1 sets.
-  - Setting: r2 = MB kept, r3 = MB of it claimed ahead (0: none); -1 leaves either.
-  - Out: r0, r1 as set (or -1, -1 before the first use, when the defaults by RAM apply), r2 = KB kept now, r3 = KB claimed ahead so far.
-  - `*V3DRender pool` goes the same way. A setting made before the GPU's first use stands, rather than the RAM defaults replacing it.
+- **RISC3D reason 8 (flags bit 7), named settings, in the shape RISC3D 0.14 chose** (`RISC3D/V3DRender/handoffs/2026-11-30-risc3d-settings-reason-8-shape.md`), for Configure's "Driver settings" group:
+  - **r1 = 0, describe setting r2:**
+    - r0 → key (`keep`, `ahead`), r1 → label, r2 → unit "MB";
+    - r3 = minimum 0, r4 = maximum (the buffer area's size in MB);
+    - r5 = the value set (-1: not set), r6 = the value in use (the default by RAM when not set).
+    - Past the last: r0 = 0.
+  - **r1 = 1, set:** r2 → key, r3 = value, or -1 for the default again. Out: r0 = the value in use.
+  - **Errors:** an unknown key is &823E10, a value outside the range &823E11.
+  - **Defaults by RAM:** more than 1.5 GB, keep 32 and ahead 32; else 16 and 8. Settings made before the GPU's first use stand.
+  - `*V3DRender pool <MB> [reserve <MB>]` sets the same values (`pool` alone leaves `ahead`).
+- **Free-pages search fixed:** with 0.50's free-pages-only default, every claim searched from 1 GB up, past the same runs with a page in use. On the owner's ePic clone (1 Dec), 248 buffers of 248 KB passed over 101,579 runs at 12.1 ms a buffer. The search now carries on from where the last free run was found, and starts again from 1 GB only when nothing above is free. The same test then passed over 259 runs at 3.9 ms a buffer.
+- **Measured on the Pi** (`V3DJob creates 248 248 0 0 3`, pool 32, nothing ahead): round 1 3.9 ms a buffer; rounds 2 and 3 (the program's own pages kept up to its peak) 0.1 and 0.0 ms.
+- **The 30 Nov connection loss:** the TestAgent connection was lost during the first run of this test on the newly cloned card. It wasn't seen again in three runs on 1 Dec, the first of them the identical script. Most likely the 12 ms-a-buffer search under the machine's state then (or a restart at the same moment); the search fix removes the first.
 - **Status:** each program shows ", most N KB" (its peak, when above what it holds now), and "keep up to" for a keep-only RESERVE.
 - **Kit 53:** `V3DJob creates <n> <KB> <quiet cs> <reserve MB> <rounds>` makes, frees and makes again.
-- **Build:** the real position check (see "build only" below): 410 GOT entries, 407 moved.
+- **The release module on the Pi** (1 Dec, md5 a8a7b48b…): the same test, round 1 3.9 ms a buffer, rounds 2 and 3 0.0 ms, 164 runs passed over, no timeouts or MMU errors. 0.50 was loaded again afterwards, as installed in `!RISC3D.GPU`.
+- **Build:** the real position check (see "build only" below): 416 GOT entries, 413 moved.
 - **Tests:**
   - Host `test_051_peak_keep`: a burst kept up to the peak and the cap, the third visit claiming nothing, the desktop's file not counted, keep-only, back to the setting at close. The 0.26 test caps the peak keep; RESERVE's unknown flag is now 4.
-  - Emulator: reason 8 read, set, leave, none, agreeing with `*V3DRender pool`, r1 = 2 refused; registration flags 249.
+  - Emulator: reason 8 described (keys, labels, unit, range, set and in use), past the last, set and back to the default, ahead 0, the same as `*V3DRender pool`, an unknown key, out of range, r1 = 2 refused; registration flags 249.
 
 ## Build only (in 0.51)
 

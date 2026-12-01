@@ -328,12 +328,20 @@ a program has jobs queued or running, it is left to the CPU.
 - **`DRM_RISCOS_RESERVE_KEEP_ONLY` (2, 0.51):** `bytes` only raises what's kept for the program when it frees buffers; nothing is claimed ahead for it, and NOW is ignored.
 - **Without any RESERVE (0.51):** a program's freed pages are kept up to the most its buffers have held, while it has the GPU open (no more than a quarter of the RAM in all).
 
-## RISC3D reason 8: the memory settings (0.51)
+## RISC3D reason 8: settings (0.51, RISC3D 0.14's shape)
 
-V3DRender registers with flags bit 7 and answers driver reason 8, so the machine's settings for kept and claimed-ahead memory can live in RISC3D's Configure window (and its Choices), not in programs' launchers.
-- **r1 = 0:** read. **r1 = 1:** set, with r2 = MB kept for programs' next buffers, r3 = MB of it claimed ahead while programs are quiet (0: none). -1 in either leaves it as it is. Other r1: an error.
-- **Out:** r0 = kept MB, r1 = ahead MB (-1, -1 until set, before the GPU's first use: then the defaults by RAM apply, 32/32 above 1.5 GB, else 16/8), r2 = KB kept now, r3 = KB claimed ahead so far.
-- A setting made before the GPU's first use stands. `*V3DRender pool <MB> reserve <MB>` is the same setting.
+V3DRender registers with flags bit 7 and answers driver reason 8, a list of named settings that RISC3D 0.14's Configure page shows and saves (`RISC3D$V3DRender$<key>` in Choices:RISC3D.Settings), applied at registration. All values are signed 32-bit integers; -1 means "not set: the driver's default".
+- **r1 = 0, describe setting r2** (0, 1, ...):
+  - r0 → key, r1 → label, r2 → unit (static strings);
+  - r3 = minimum, r4 = maximum;
+  - r5 = the value set (-1 if not), r6 = the value in use.
+  - Past the last: r0 = 0.
+- **r1 = 1, set:** r2 → key, r3 = value (-1: the default again). Out: r0 = the value in use. Errors: &823E10 for an unknown key, &823E11 for a value outside the range.
+- **V3DRender's settings:**
+  - `keep`, "Memory kept for programs", MB, 0 to the buffer area's size: freed buffers' pages kept for programs' next ones.
+  - `ahead`, "Memory claimed ahead", MB, 0 (none) to the area's size: claimed while no program is calling.
+  - Defaults by RAM: more than 1.5 GB, 32 and 32; else 16 and 8.
+- A setting made before the GPU's first use stands. `*V3DRender pool <MB> [reserve <MB>]` sets the same values.
 - These are the machine's floor. Each program also has its freed memory kept up to its own peak while it runs, and RESERVE can ask for more.
 
 ## RISC3D reason 7: the GPU's performance counters (0.45)

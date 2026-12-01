@@ -603,8 +603,32 @@ page_pa (uint32_t page)
 
 /* a run of contiguous pages from physical address `from` up, recommended
    by OS_Memory 12 (and, with FreeOnly, all free) */
+/* (0.51) With free pages only (0.50's default), each claim searched from
+   1 GB up past every run with a page in use, and the same busy runs were
+   passed over again by every claim: on the owner's ePic clone (1 Dec
+   2026) 248 buffers of 248 KB passed over 101,579 runs, 12 ms a buffer.
+   The search now carries on from where the last free run was found, and
+   starts again from the bottom only when there's nothing free above. */
+static uint64_t free_from;
+
+static uint32_t find_run_from (uint32_t pages, uint32_t align_log2, uint64_t from);
+
 static uint32_t
 find_run (uint32_t pages, uint32_t align_log2, uint64_t from)
+{
+  if (!pi4_free_only || from != HIGH_FROM || free_from <= from)
+    return find_run_from (pages, align_log2, from);
+  uint32_t got = find_run_from (pages, align_log2, free_from);
+  if (got == DA_RELEASE)
+    {
+      free_from = 0;			/* nothing free above: from the bottom again */
+      got = find_run_from (pages, align_log2, from);
+    }
+  return got;
+}
+
+static uint32_t
+find_run_from (uint32_t pages, uint32_t align_log2, uint64_t from)
 {
   for (int tries = 0; tries < 512; tries++)
     {
@@ -614,7 +638,15 @@ find_run (uint32_t pages, uint32_t align_log2, uint64_t from)
 	return DA_RELEASE;
       uint32_t bad;
       if (!pi4_free_only || run_free (r.r[3], pages, &bad))
-	return r.r[3];
+	{
+	  if (pi4_free_only && from >= HIGH_FROM)
+	    {
+	      uint64_t pa = page_pa (r.r[3]);
+	      if (pa)
+		free_from = pa;		/* (0.51) the next search starts here */
+	    }
+	  return r.r[3];
+	}
       uint64_t pa = page_pa (bad);
       if (!pa || pa + 4096 <= from)
 	return DA_RELEASE;
