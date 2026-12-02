@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 53		/* 0.53 */
+#define VERSION 54		/* 0.54 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -2461,6 +2461,8 @@ mod_command (int index, const char *tail, int argc)
     }
   write_hex8 ((uint32_t) pt);
   write0 (pt >= 0x40000000u ? " (above 1 GB)" : " (below 1 GB)");
+  if (pi4_pt_moved)
+    write0 ("; pages in use were moved to make it (no free 4 MB)");	/* (0.54) */
   newline ();
   if (pi4_free_only)
     line ("Free pages only: runs passed over (in use): ", pi4_free_skips);	/* (0.35; 0.50 default) */

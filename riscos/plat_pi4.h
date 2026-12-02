@@ -25,6 +25,7 @@ extern int pi4_no_wfi;
 extern int pi4_low_mem;
 extern int pi4_free_only;		/* (0.35) */
 extern uint32_t pi4_free_skips;	/* (0.35) */
+extern int pi4_pt_moved;		/* (0.54) */
 extern uint32_t pi4_area_clamp;		/* (0.30) */		/* (0.27) LowMem */
 extern struct v3d_dev *pi4_poll;	/* (0.27) NoIRQ: waits poll this device */
 extern uint32_t pi4_area_mb;	/* the BO area asked for (0.09); (0.39) the most it grows to */

@@ -619,7 +619,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 53 and out[8] != 0, "version 0.53, statistics in r8")
+    check(out[0] == 54 and out[8] != 0, "version 0.54, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -1958,6 +1958,24 @@ def test_035_first_use(data):
         mod.swi(2, {0: out[0]})
         mod.finalise()
 
+    # (0.54) no free 4 MB anywhere (every page RISC OS recommends is in
+    # use): the page table is still made, by letting pages be moved, once
+    m = Pi4()
+    m.used_pages = range(0, 1 << 21)
+    m.honour_range = False                  # (ranges from below 1 GB as the search moves on)
+    mod = Module(m, data, 0x20010000)
+    initialise(mod, "NoWFI", early=False)
+    out, e = mod.swi(1, {0: 0})
+    m.output = ""
+    mod.command("V3DRender")
+    check(e is None and "pages in use were moved to make it" in m.output,
+          "(0.54) no free 4 MB: the page table moves pages in use rather than fail (%s)" % (e,))
+    claimed = [pa >> 12 for a in m.areas.values() for pa in a["claimed"].values()]
+    check(any(p in m.used_pages for p in claimed), "(0.54) a page in use was asked for, for the page table")
+    if e is None:
+        mod.swi(2, {0: out[0]})
+    mod.finalise()
+
 
 def test_036_closedown(data):
     """(0.36) Service_WimpCloseDown closes a task's files only when it
@@ -2386,7 +2404,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.53: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.54: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.54: the GPU's page table is made even when no free 4 MB is left (2 December 2026)
+
+- **What happened on 2 Dec (Pi):** after a morning of RMLoads, a newly loaded V3DRender couldn't make its 4 MB page table: "There isn't 4 MB of contiguous memory for the GPU's page table".
+  - With "free pages only" (the default since 0.50), every run RISC OS recommended had a page in use: 4,096 were passed over.
+  - So every program that opened the GPU failed. riscos-mesa's libraries fell back silently to software (OSMesa), which gave Strada's blank page (EGL error &3003) and riscos-mesa's GPUProbe "Mesa OffScreen", from 08:20 to 09:10.
+  - My reload of the GPU folder's 0.52 at 08:20 had already failed this way. I missed the error and said that 2D was on.
+- **0.54:** the page table is claimed once, at first use. If no free run is found, above 1 GB or anywhere below 4 GB, the claim is made again letting RISC OS move pages in use (as before 0.50) rather than failing. Buffers still take free pages only.
+  - `*V3DRender`'s "Page table at" line adds "pages in use were moved to make it (no free 4 MB)" when that happened.
+- **The workaround on 0.50–0.53:** `*V3DRender claim free off`, then whatever first uses the GPU (for example `*V3DRender 2D on`), then `*V3DRender claim free on`. A restart also clears it.
+- **Tests:**
+  - Emulator: with every recommended page in use, the page table is made, a page in use is asked for, and the status says so.
+  - Totals: host 5,711, emulator 581,581, all passed. check-pic: 424 GOT entries, 421 moved. Module md5 e558b5cb7ca009c7e6f98d79c0d5a6c3, kit 56 (kit 55 loading 0.54).
+  - Not run on the Pi: TestAgent was in use, and a freshly restarted Pi has free memory, so the new path wouldn't be taken there anyway.
+
 ## 0.53: a poll word per wait (Strada's lost wake-ups); "sleep" in RISC3D's settings (2 December 2026)
 
 - **What went wrong in 0.52:** Strada (0.0.0.119, UnixLib rc12-web23, `sleep on`) painting tiles on the GPU had two threads on one GPU file, the compositor and Skia's painter. Its scrolling dropped from 48 to 24 fps, with 52 frames over 50 ms, all of it waiting after the swap. Strada's reading was right:

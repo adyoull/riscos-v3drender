@@ -657,6 +657,7 @@ find_run_from (uint32_t pages, uint32_t align_log2, uint64_t from)
 }
 
 uint32_t pi4_free_skips;		/* (0.35) runs passed over for a page in use */
+int pi4_pt_moved;			/* (0.54) the page table needed pages in use moved */
 
 static uint32_t
 high_run (uint32_t pages, uint32_t align_log2)
@@ -1002,6 +1003,19 @@ pi4_memory (struct v3d_dev *v3d)
   uint32_t page = high_run (1024, 12);
   if (page == DA_RELEASE)
     page = find_run (1024, 12, 0);	/* (0.35) anywhere (free only, with FreeOnly) */
+  if (page == DA_RELEASE && pi4_free_only)
+    {
+      /* (0.54) Claimed once, at first use: rather than fail, let RISC OS
+	 move pages in use, as before 0.50. (2 Dec: after many reloads no
+	 free 4 MB run was left, so every program fell back to software.) */
+      pi4_free_only = 0;
+      page = high_run (1024, 12);
+      if (page == DA_RELEASE)
+	page = find_run (1024, 12, 0);
+      pi4_free_only = 1;
+      if (page != DA_RELEASE)
+	pi4_pt_moved = 1;
+    }
   if (page == DA_RELEASE)
     return ERR (err_pt);
   e = pmp_claim_map (&pi4.pt, 0, 1024, page, PAGE_AP_PRIVILEGED);
