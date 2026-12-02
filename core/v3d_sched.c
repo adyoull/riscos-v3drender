@@ -62,59 +62,88 @@ retire (struct v3d_dev *v3d, struct v3d_job *job)
     v3d_sleep_wake (v3d, -1);		/* (0.52) any job: fences may be shared */
 }
 
-/* (0.52) Interrupts off. Sets the poll word of a sleeping file (or of
-   every one, file -1) and unmarks it. */
+/* (0.52) Interrupts off. Sets the marked poll words of a file (or of
+   every file, file -1) and unmarks them. */
 void
 v3d_sleep_wake (struct v3d_dev *v3d, int file)
 {
   int woke = 0;
   for (int f = 0; f < V3D_MAX_FILES; f++)
-    if ((file < 0 || f == file) && v3d->sleeping[f])
+    if ((file < 0 || f == file) && v3d->sleep_mask[f])
       {
-	v3d->sleeping[f] = 0;
-	v3d->sleepers--;
-	v3d->poll[f] = 1;
+	uint32_t m = v3d->sleep_mask[f];
+	for (int i = 0; i < V3D_SLEEP_SLOTS; i++)
+	  if (m & (1u << i))
+	    {
+	      v3d->poll[f][i] = 1;
+	      v3d->sleepers--;
+	    }
+	v3d->sleep_mask[f] = 0;
 	woke = 1;
       }
   if (woke)
     plat_wake ();
 }
 
-/* (0.52) From the ticker, interrupts off: wakes sleeping files whose
-   wait has passed its deadline. */
+/* (0.52) From the ticker, interrupts off: wakes the waits that have
+   passed their deadlines. */
 void
 v3d_sleep_deadlines (struct v3d_dev *v3d)
 {
   if (!v3d->sleepers)
     return;
   int64_t now = v3d_now_ns ();
+  int woke = 0;
   for (int f = 0; f < V3D_MAX_FILES; f++)
-    if (v3d->sleeping[f] && v3d->sleep_deadline[f] != INT64_MAX
-	&& now >= v3d->sleep_deadline[f])
-      v3d_sleep_wake (v3d, f);
+    for (int i = 0; v3d->sleep_mask[f] && i < V3D_SLEEP_SLOTS; i++)
+      if (v3d->sleep_mask[f] & (1u << i) && v3d->sleep_deadline[f][i] != INT64_MAX
+	  && now >= v3d->sleep_deadline[f][i])
+	{
+	  v3d->poll[f][i] = 1;
+	  v3d->sleep_mask[f] &= ~(1u << i);
+	  v3d->sleepers--;
+	  woke = 1;
+	}
+  if (woke)
+    plat_wake ();
+}
+
+/* (0.53) a word for this wait: the next one not marked (a marked one is
+   a parked thread's; all marked: share the next, as all are set at once) */
+static int
+sleep_slot (struct v3d_dev *v3d, int file)
+{
+  unsigned s = plat_irq_off ();
+  int i = v3d->sleep_next[file] % V3D_SLEEP_SLOTS;
+  for (int n = 0; n < V3D_SLEEP_SLOTS; n++, i = (i + 1) % V3D_SLEEP_SLOTS)
+    if (!(v3d->sleep_mask[file] & (1u << i)))
+      break;
+  v3d->sleep_next[file] = (uint8_t) ((i + 1) % V3D_SLEEP_SLOTS);
+  plat_irq_restore (s);
+  return i;
 }
 
 static void
-sleep_mark (struct v3d_dev *v3d, int file, int64_t deadline_ns)
+sleep_mark (struct v3d_dev *v3d, int file, int slot, int64_t deadline_ns)
 {
   unsigned s = plat_irq_off ();
-  v3d->poll[file] = 0;
-  if (!v3d->sleeping[file])
+  v3d->poll[file][slot] = 0;
+  if (!(v3d->sleep_mask[file] & (1u << slot)))
     {
-      v3d->sleeping[file] = 1;
+      v3d->sleep_mask[file] |= 1u << slot;
       v3d->sleepers++;
     }
-  v3d->sleep_deadline[file] = deadline_ns;
+  v3d->sleep_deadline[file][slot] = deadline_ns;
   plat_irq_restore (s);
 }
 
 static void
-sleep_unmark (struct v3d_dev *v3d, int file)
+sleep_unmark (struct v3d_dev *v3d, int file, int slot)
 {
   unsigned s = plat_irq_off ();
-  if (v3d->sleeping[file])
+  if (v3d->sleep_mask[file] & (1u << slot))
     {
-      v3d->sleeping[file] = 0;
+      v3d->sleep_mask[file] &= ~(1u << slot);
       v3d->sleepers--;
     }
   plat_irq_restore (s);
@@ -473,29 +502,30 @@ v3d_wait_fences_file (struct v3d_dev *v3d, int file,
 		      int64_t deadline_ns, int *first)
 {
   int may_sleep = file >= 0 && file < V3D_MAX_FILES && v3d->sleep_on;
+  int slot = may_sleep ? sleep_slot (v3d, file) : 0;
   for (;;)
     {
       v3d_service (v3d);
       /* (0.52) marked before looking, so a job finishing from here on
 	 sets the word */
       if (may_sleep)
-	sleep_mark (v3d, file, deadline_ns);
+	sleep_mark (v3d, file, slot, deadline_ns);
       if (fences_done (v3d, f, n, all, first))
 	{
 	  if (may_sleep)
-	    sleep_unmark (v3d, file);
+	    sleep_unmark (v3d, file, slot);
 	  return 0;
 	}
       if (deadline_ns != INT64_MAX && v3d_now_ns () >= deadline_ns)
 	{
 	  if (may_sleep)
-	    sleep_unmark (v3d, file);
+	    sleep_unmark (v3d, file, slot);
 	  return -V3D_ETIME;
 	}
       if (may_sleep)
 	{
 	  v3d->stats.sleeps_asked++;
-	  if (plat_sleep (&v3d->poll[file]))
+	  if (plat_sleep (&v3d->poll[file][slot]))
 	    {
 	      v3d->stats.sleeps_claimed++;
 	      /* A handler that slept here itself (TaskWindow) comes back
@@ -505,7 +535,7 @@ v3d_wait_fences_file (struct v3d_dev *v3d, int file,
 	      v3d_service (v3d);
 	      if (fences_done (v3d, f, n, all, first))
 		{
-		  sleep_unmark (v3d, file);
+		  sleep_unmark (v3d, file, slot);
 		  return 0;
 		}
 	      return -V3D_EINTR;

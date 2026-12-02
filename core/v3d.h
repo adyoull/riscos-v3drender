@@ -57,6 +57,7 @@ enum v3d_bank { V3D_BANK_HUB, V3D_BANK_CORE0, V3D_BANK_SMS, V3D_BANK_BRIDGE, V3D
 
 /* Sizes (fixed tables: nothing is allocated with interrupts off) */
 #define V3D_MAX_FILES 32
+#define V3D_SLEEP_SLOTS 32	/* (0.53) poll words a file (a bit each in sleep_mask) */
 /* (0.30) BOs and each file's handles are tables that grow (doubling,
    in SVC, swapped in with interrupts off) up to these: indices are 16
    bits. 0.29 had fixed tables of 4096 handles a file and 8192 BOs;
@@ -278,14 +279,20 @@ struct v3d_dev
   uint8_t sync_file_used[V3D_MAX_SYNC_FILES];
 
   struct v3d_stats stats;
-  /* (0.52) sleeping waits (OS_UpCall 6, UnixLib's threads): a poll word
-     per file, set when any job finishes (or the wait's deadline passes,
-     or the file closes) while the file is marked as sleeping */
+  /* (0.52) sleeping waits (OS_UpCall 6, UnixLib's threads). (0.53) A
+     poll word per WAIT, not per file: each wait takes the next of the
+     file's V3D_SLEEP_SLOTS words (one not marked, if there is one), and
+     only that wait ever clears it. 0.52's one word a file was cleared
+     by a second thread's wait after a job had set it for a first,
+     parked thread (Strada, two GPU threads: ~50 ms lost wake-ups). A
+     marked word is set when any job finishes, its wait's deadline
+     passes, or the file closes. */
   int sleep_on;				/* *V3DRender sleep on|off (off by default) */
-  int sleepers;				/* files marked */
-  uint8_t sleeping[V3D_MAX_FILES];
-  int64_t sleep_deadline[V3D_MAX_FILES];
-  volatile uint32_t poll[V3D_MAX_FILES];
+  int sleepers;				/* words marked, all files */
+  uint32_t sleep_mask[V3D_MAX_FILES];	/* marked words, a bit each */
+  uint8_t sleep_next[V3D_MAX_FILES];
+  int64_t sleep_deadline[V3D_MAX_FILES][V3D_SLEEP_SLOTS];
+  volatile uint32_t poll[V3D_MAX_FILES][V3D_SLEEP_SLOTS];
   int dumped;				/* the first hang's dump is taken */
   int reset_asked;			/* v3d_cancel_all's reset (0.10): for the log */
   int hold;				/* (0.23) pages are moving: start no job */

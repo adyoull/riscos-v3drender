@@ -619,7 +619,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 52 and out[8] != 0, "version 0.52, statistics in r8")
+    check(out[0] == 53 and out[8] != 0, "version 0.53, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -733,6 +733,10 @@ def main():
         check(not e and m.cstr(o[0]) == "ahead" and o[5] == 0xFFFFFFFF and o[6] == 32,
               "(0.51) and ahead (%s %s)" % (m.cstr(o[0]), o[5:7]))
         o, e = drv(8, {1: 0, 2: 2})
+        check(not e and m.cstr(o[0]) == "sleep" and m.cstr(o[2]) == "" and o[3] == 0 and o[4] == 1
+              and o[5] == 0xFFFFFFFF and o[6] == 0,
+              "(0.53) and sleep: a tick box (unit \"\", 0 to 1), not set, off (%s %s)" % (m.cstr(o[0]), o[3:7]))
+        o, e = drv(8, {1: 0, 2: 3})
         check(not e and o[0] == 0, "(0.51) past the last: r0 = 0")
         K = SCRATCH + 0x7000
         m.uc.mem_write(K, b"keep\0")
@@ -762,6 +766,19 @@ def main():
         check(bool(e), "(0.51) out of range: an error")
         o, e = drv(8, {1: 2})
         check(bool(e), "(0.51) reason 8, r1 = 2: an error")
+        m.uc.mem_write(K, b"sleep\0")
+        o, e = drv(8, {1: 1, 2: K, 3: 1})
+        m.output = ""
+        mod.command("V3DRender")
+        check(not e and o[0] == 1 and "Sleeping waits:        on" in m.output,
+              "(0.53) set sleep 1: on, as *V3DRender sleep on")
+        o, e = drv(8, {1: 1, 2: K, 3: 2})
+        check(bool(e), "(0.53) sleep 2: out of range")
+        mod.command("V3DRender", "sleep off", 2)
+        o, e = drv(8, {1: 0, 2: 2})
+        check(o[5] == 0 and o[6] == 0, "(0.53) *V3DRender sleep off and reason 8 are the same setting")
+        o, e = drv(8, {1: 1, 2: K, 3: 0xFFFFFFFF})
+        check(not e and o[0] == 0, "(0.53) -1: the default (off)")
         mod.command("V3DRender", "pool 32 reserve 32", 4)
         # (0.45) reason 7: the performance counters (selected by a Wimp task)
         m.task = 0x4A5B0001
@@ -2369,7 +2386,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.52: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.53: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

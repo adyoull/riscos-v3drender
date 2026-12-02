@@ -143,9 +143,9 @@ v3d_close (struct v3d_dev *v3d, int f)
   /* (0.52) no thread sleeps on a closed file */
   {
     unsigned s = plat_irq_off ();
-    if (v3d->sleeping[f])
-      v3d_sleep_wake (v3d, f);
-    v3d->poll[f] = 1;
+    v3d_sleep_wake (v3d, f);
+    for (int i = 0; i < V3D_SLEEP_SLOTS; i++)
+      v3d->poll[f][i] = 1;
     plat_irq_restore (s);
   }
   struct v3d_file *file = &v3d->files[f];

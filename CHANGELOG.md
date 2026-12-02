@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.53: a poll word per wait (Strada's lost wake-ups); "sleep" in RISC3D's settings (2 December 2026)
+
+- **What went wrong in 0.52:** Strada (0.0.0.119, UnixLib rc12-web23, `sleep on`) painting tiles on the GPU had two threads on one GPU file, the compositor and Skia's painter. Its scrolling dropped from 48 to 24 fps, with 52 frames over 50 ms, all of it waiting after the swap. Strada's reading was right:
+  - 0.52 had one poll word per file and cleared it at the start of every wait.
+  - So: the compositor parks on the word, its job finishes and sets the word, then the painter starts a wait and clears it.
+  - The compositor then slept on until the next job, the 5 cs ticker or UnixLib's safety limit.
+- **0.53:** each wait takes a word of its own, the next of the file's 32 that isn't marked. Only that wait ever clears it.
+  - A finishing job sets every marked word of every file. The deadline ticker and closing the file set them too.
+  - A word that has been set is used again only after the file's other 31 have been. That gives a woken thread time to run before its word is cleared again.
+  - With all 32 marked (32 threads parked on one file), a wait shares the next word, as all marked words are set together.
+- **RISC3D reason 8 key `sleep`:**
+  - Shown as "Let other threads run during GPU waits", unit "", 0 to 1: a tick box in Configure (RISC3D's page 1.14 already shows it, as `RISC3D$V3DRender$sleep`).
+  - It is the same setting as `*V3DRender sleep on|off`. -1 is the default, off.
+  - Leave it off until a UnixLib with the UpCall 6 handler (rc12 or later) and a !MesaLibs that asks again after EINTR (27test11 or later) are the released ones.
+- **Pi (2 Dec, this module, MESA's ctxbench12 with UnixLib rc12):**
+  - Another thread's share while frames wait for the GPU: 55% with sleep off, **107%** with it on.
+  - Frames with it busy: 9.81 → 5.29 ms.
+  - 918 asked, 258 taken; no timeouts, no MMU errors. This is the same as 0.52 with one GPU thread.
+  - 0.52, the installed one, was loaded again afterwards. Strada's two-thread case is for Strada to run again.
+- **Tests:**
+  - Host `test_052_sleep` now also has two threads on one file: A's word, set by A's job, stays set when B starts a wait. Both parked words are set by the next job.
+  - Totals: host 5,711, emulator 398,383, all passed. check-pic: 422 GOT entries, 419 moved. Module md5 b616d83bb64dd534fdc94447301598cf (the build tested on the Pi). Kit 55 (kit 54 loading 0.53).
+  - Emulator: reason 8 describes `sleep` (tick box, not set, off); set 1 is on, as `*V3DRender sleep on`; 2 is out of range; `*V3DRender sleep off` and reason 8 are the same setting; -1 gives the default.
+
 ## 0.52: waits that let a program's other threads run (UpCall 6, for UnixLib) (1 December 2026)
 
 - **Why:**

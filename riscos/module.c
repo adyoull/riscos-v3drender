@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 52		/* 0.52 */
+#define VERSION 53		/* 0.53 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -257,8 +257,26 @@ tick_c (void)
 
 /* (0.52) sleeping waits: *V3DRender sleep on|off (off by default:
    a program on a !MesaLibs before 27test11 doesn't ask again after
-   EINTR) */
-static int sleep_wanted;
+   EINTR). (0.53) also RISC3D reason 8's key "sleep" (0/1, -1 the
+   default: off) */
+static int sleep_wanted, set_sleep = -1;
+
+static void
+sleep_setting (int v)
+{
+  set_sleep = v;
+  sleep_wanted = v > 0;
+  if (dev && inited)
+    {
+      dev->sleep_on = sleep_wanted;
+      if (!sleep_wanted)
+	{
+	  unsigned st = plat_irq_off ();
+	  v3d_sleep_wake (dev, -1);
+	  plat_irq_restore (st);
+	}
+    }
+}
 
 int
 plat_sleep (volatile uint32_t *word)
@@ -778,9 +796,21 @@ settings_call (regs *r)
   if (r->r[1] == 0)
     {
       int i = (int) r->r[2];
-      if (i < 0 || i > 1)
+      if (i < 0 || i > 2)
 	{
 	  r->r[0] = 0;			/* past the last */
+	  return 0;
+	}
+      if (i == 2)
+	{
+	  /* (0.53) a tick box in Configure: unit "", 0 to 1 */
+	  r->r[0] = (unsigned) "sleep";
+	  r->r[1] = (unsigned) "Let other threads run during GPU waits";
+	  r->r[2] = (unsigned) "";
+	  r->r[3] = 0;
+	  r->r[4] = 1;
+	  r->r[5] = (unsigned) set_sleep;
+	  r->r[6] = (unsigned) sleep_wanted;
 	  return 0;
 	}
       /* (no tables of pointers: the module isn't relocated) */
@@ -797,6 +827,14 @@ settings_call (regs *r)
     {
       const char *k = (const char *) r->r[2];
       int v = (int) r->r[3], keep = key_is (k, "keep");
+      if (key_is (k, "sleep"))
+	{
+	  if (v < -1 || v > 1)
+	    return ERR (err_setting_range);
+	  sleep_setting (v);
+	  r->r[0] = (unsigned) sleep_wanted;
+	  return 0;
+	}
       if (!keep && !key_is (k, "ahead"))
 	return ERR (err_setting_key);
       if (v < -1 || v > settings_most ())
@@ -2069,17 +2107,7 @@ mod_command (int index, const char *tail, int argc)
 	    tail++;
 	  if ((tail[0] | 32) != 'o' || ((tail[1] | 32) != 'n' && (tail[1] | 32) != 'f'))
 	    return ERR (err_syntax);
-	  sleep_wanted = (tail[1] | 32) == 'n';
-	  if (dev && inited)
-	    {
-	      dev->sleep_on = sleep_wanted;
-	      if (!sleep_wanted)
-		{
-		  unsigned st = plat_irq_off ();
-		  v3d_sleep_wake (dev, -1);
-		  plat_irq_restore (st);
-		}
-	    }
+	  sleep_setting ((tail[1] | 32) == 'n');
 	  return 0;
 	}
       /* (0.40) *V3DRender scale draw|compute: how PRESENT scales */

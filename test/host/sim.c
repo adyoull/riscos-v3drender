@@ -1654,16 +1654,33 @@ test_052_sleep (void)
   dev->sleep_on = 1;
   CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
   CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR);
-  CHECK (sleep_calls == 1 && sleep_word == &dev->poll[f] && *sleep_word == 0);
-  CHECK (dev->sleeping[f] && dev->sleepers == 1);
+  CHECK (sleep_calls == 1 && sleep_word == &dev->poll[f][0] && *sleep_word == 0);
+  CHECK (dev->sleep_mask[f] == 1 && dev->sleepers == 1);
   CHECK (dev->stats.sleeps_asked == 1 && dev->stats.sleeps_claimed == 1);
   /* the job finishes: the word is set, the file unmarked, a wake asked */
   int w0 = wakes;
   sim_finish (V3D_RENDER);
-  CHECK (*sleep_word == 1 && !dev->sleeping[f] && dev->sleepers == 0 && wakes == w0 + 1);
+  CHECK (*sleep_word == 1 && !dev->sleep_mask[f] && dev->sleepers == 0 && wakes == w0 + 1);
   /* asked again: done */
   CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == 0 && sleep_calls == 1);
   CHECK (dev->sleepers == 0);
+  /* (0.53) two threads on one file (Strada's compositor and Skia's
+     painter): A parks; A's job sets A's word; B's wait mustn't clear it */
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR);
+  volatile uint32_t *wa = sleep_word;
+  sim_finish (V3D_RENDER);
+  CHECK (*wa == 1);
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR);
+  CHECK (sleep_word != wa && *wa == 1 && *sleep_word == 0);
+  /* and B parked while A parks again: both words marked, both set by a job */
+  volatile uint32_t *wb2 = sleep_word;
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR);
+  CHECK (sleep_word != wb2 && dev->sleepers == 2);
+  sim_finish (V3D_RENDER);
+  CHECK (*wb2 == 1 && *sleep_word == 1 && dev->sleepers == 0);
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == 0);
   /* WAIT_BO with a timeout: EINTR, the time counted down */
   uint32_t bo = bo_new (f, 4096, 0);
   struct drm_v3d_submit_cl s2 = { .rcl_start = 5, .rcl_end = 6,
@@ -1676,7 +1693,7 @@ test_052_sleep (void)
   now_cs += 200;
   w0 = wakes;
   v3d_sleep_deadlines (dev);
-  CHECK (dev->poll[f] == 1 && !dev->sleeping[f] && wakes == w0 + 1);
+  CHECK (*sleep_word == 1 && !dev->sleep_mask[f] && wakes == w0 + 1);
   /* a timeout of 0 never sleeps */
   int c0 = sleep_calls;
   wb.timeout_ns = 0;
@@ -1707,12 +1724,11 @@ test_052_sleep (void)
   c0 = sleep_calls;
   CHECK (v3d_wait_fences (dev, &never, 1, 1, 0, 0) == -V3D_ETIME && sleep_calls == c0);
   /* closing the file: no one sleeps on it */
-  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR && dev->sleeping[f]);
-  volatile uint32_t *word = &dev->poll[f];
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR && dev->sleep_mask[f]);
   sim_finish (V3D_RENDER);
-  *word = 0;
   CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
-  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR && dev->sleeping[f]);
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR && dev->sleep_mask[f]);
+  volatile uint32_t *word = sleep_word;
   auto_finish = 1;
   v3d_close (dev, f);
   auto_finish = 0;
