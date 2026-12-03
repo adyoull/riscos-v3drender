@@ -366,7 +366,7 @@ class Pi4(Machine):
             self.callbacks_added = getattr(self, "callbacks_added", 0) + 1
             return
         if base == 0x33:                          # (0.52) OS_UpCall
-            self.upcalls = getattr(self, "upcalls", []) + [(r[0], r[1])]
+            self.upcalls = getattr(self, "upcalls", []) + [(r[0], r[1], r[2], r[3])]
             if r[0] == 6 and getattr(self, "upcall_claim", 0):
                 out(0, 0)                         # claimed (UnixLib's)
             return
@@ -619,7 +619,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 55 and out[8] != 0, "version 0.55, statistics in r8")
+    check(out[0] == 56 and out[8] != 0, "version 0.56, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -939,6 +939,8 @@ def main():
     ups = getattr(m, "upcalls", [])
     check(len(ups) == 1 and ups[0][0] == 6 and ups[0][1] % 4 == 0 and m.word(ups[0][1]) == 0,
           "(0.52) OS_UpCall 6 with a word-aligned poll word, 0 (%s)" % ups)
+    check(ups[0][2] == 0x52443356 and ups[0][3] == 1,
+          "(0.56) marked as V3DRender's (r2 \"V3DR\"), r3 1: a claim ends the request (%s)" % (ups,))
     sc = getattr(m, "setcallbacks", 0)
     m.finish(R["INT_FLDONE"])
     check(m.word(ups[0][1]) == 1 and getattr(m, "setcallbacks", 0) == sc + 1,
@@ -954,6 +956,15 @@ def main():
     mod.command("V3DRender", "", 0)
     check("Sleeping waits:        on; " in m.output and " asked, 1 taken" in m.output,
           "(0.52) *V3DRender shows the sleeping waits")
+    m.output = ""
+    mod.command("V3DRender", "requests", 1)
+    o = m.output.replace("\r", "")
+    check("SYNCOBJ_WAIT  " in o and "SUBMIT_CL     " in o and "GPU waits that made OS_UpCall 6: " in o,
+          "(0.56) *V3DRender requests lists them by kind (%r)" % o[:300])
+    mod.command("V3DRender", "requests zero", 2)
+    m.output = ""
+    mod.command("V3DRender", "requests", 1)
+    check("SYNCOBJ_WAIT  " not in m.output, "(0.56) *V3DRender requests zero")
     mod.command("V3DRender", "sleep off", 2)
     m.upcalls = []
     ret, _ = ioctl(R["IOCTL_WAIT_BO"], struct.pack("<IIQ", handle, 0, 0))
@@ -2404,7 +2415,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.55: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.56: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

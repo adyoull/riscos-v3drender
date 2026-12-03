@@ -41,10 +41,12 @@ void plat_barrier (void);		/* the CPU's writes are in memory */
 unsigned plat_irq_off (void);
 void plat_irq_restore (unsigned state);
 /* (0.52) asks whoever runs this program's threads to run others until
-   *word isn't 0 (OS_UpCall 6): 1 if it was taken (then end the call
-   with EINTR), 0 if not; and asks for that to be looked at soon (from
-   the interrupt: OS_SetCallBack) */
-int plat_sleep (volatile uint32_t *word);
+   *word isn't 0 (OS_UpCall 6): 1 if it was taken, 0 if not; and asks
+   for that to be looked at soon (from the interrupt: OS_SetCallBack).
+   (0.56) Marked as V3DRender's (r2 "V3DR"), made at every program wait,
+   sleep on or off; `ends` (r3) says whether a claim ends the request
+   with EINTR (sleep on) or the wait simply carries on (sleep off) */
+int plat_sleep (volatile uint32_t *word, int ends);
 void plat_wake (void);
 void plat_wait (void);			/* until an interrupt, or a moment */
 void *plat_alloc (size_t bytes);	/* zeroed; not with interrupts off */

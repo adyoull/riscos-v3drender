@@ -332,6 +332,7 @@ a program has jobs queued or running, it is left to the CPU.
 ## Waits that let other threads run: OS_UpCall 6 (0.52)
 
 With `*V3DRender sleep on` or RISC3D reason 8 key `sleep` = 1 (0.53; off by default), SYNCOBJ_WAIT, WAIT_BO and the sync-file wait (`'R'` SYNC_FILE_WAIT) make `OS_UpCall 6` (UpCall_Sleep) when the work isn't done:
+- **(0.56) Made at every such wait, sleep on or off:** r2 = &52443356 ("V3DR") marks it as V3DRender's GPU wait; r3 = 1 if a claim ends the request with EINTR (sleep on), 0 if V3DRender then simply carries on waiting (sleep off). MWC may serve forwarded SWIs inside it; UnixLib may claim it for its own threads.
 - **The UpCall:** r0 = 6, r1 = a poll word, from SVC mode with interrupts on. Never from GraphicsV, a callback or an interrupt.
   - The word is the wait's own (0.53: one of 32 per V3DRender file; 0.52 had one per file, which a second thread's wait could clear before a parked thread saw it). It is in V3DRender's RMA, word-aligned, and valid while the file is open.
   - V3DRender sets it to 1 when any job finishes while the file waits, when the wait's deadline passes (within 5 cs), and when the file closes. On setting it from the interrupt it calls `OS_SetCallBack`.

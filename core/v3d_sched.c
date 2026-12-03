@@ -501,7 +501,11 @@ v3d_wait_fences_file (struct v3d_dev *v3d, int file,
 		      const struct v3d_fence *f, int n, int all,
 		      int64_t deadline_ns, int *first)
 {
-  int may_sleep = file >= 0 && file < V3D_MAX_FILES && v3d->sleep_on;
+  /* (0.56) every wait a program asked for makes the UpCall, marked as
+     V3DRender's, so MWC can serve forwarded SWIs inside it; `sleep`
+     says only whether a claim ends the request with EINTR */
+  int may_sleep = file >= 0 && file < V3D_MAX_FILES;
+  int ends = v3d->sleep_on;
   int slot = may_sleep ? sleep_slot (v3d, file) : 0;
   for (;;)
     {
@@ -522,10 +526,12 @@ v3d_wait_fences_file (struct v3d_dev *v3d, int file,
 	    sleep_unmark (v3d, file, slot);
 	  return -V3D_ETIME;
 	}
+      uint64_t t = plat_time_ns ();	/* (0.56) the counter, not centiseconds */
       if (may_sleep)
 	{
 	  v3d->stats.sleeps_asked++;
-	  if (plat_sleep (&v3d->poll[file][slot]))
+	  int taken = plat_sleep (&v3d->poll[file][slot], ends);
+	  if (taken)
 	    {
 	      v3d->stats.sleeps_claimed++;
 	      /* A handler that slept here itself (TaskWindow) comes back
@@ -535,13 +541,20 @@ v3d_wait_fences_file (struct v3d_dev *v3d, int file,
 	      v3d_service (v3d);
 	      if (fences_done (v3d, f, n, all, first))
 		{
+		  v3d->wait_ns += plat_time_ns () - t;
 		  sleep_unmark (v3d, file, slot);
 		  return 0;
 		}
-	      return -V3D_EINTR;
+	      if (ends)
+		{
+		  v3d->wait_ns += plat_time_ns () - t;
+		  return -V3D_EINTR;
+		}
+	      /* (0.56) sleep off: the wait carries on here */
 	    }
 	}
       plat_wait ();
+      v3d->wait_ns += plat_time_ns () - t;
     }
 }
 

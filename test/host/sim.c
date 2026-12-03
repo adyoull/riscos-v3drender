@@ -231,10 +231,12 @@ sim_finish (int q)
 static int sleep_mode, sleep_calls, wakes;
 static volatile uint32_t *sleep_word;
 static void sim_finish (int q);
+static int sleep_ends;
 int
-plat_sleep (volatile uint32_t *word)
+plat_sleep (volatile uint32_t *word, int ends)
 {
   sleep_calls++;
+  sleep_ends = ends;
   sleep_word = word;
   if (sleep_mode == 2)
     for (int q = 0; q < V3D_HW_QUEUES; q++)
@@ -1648,14 +1650,19 @@ test_052_sleep (void)
   sleep_mode = 1;
   CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
   auto_finish = 1;
-  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == 0 && sleep_calls == 0);
+  /* (0.56) the UpCall is made with sleep off too (r3 0): a claim doesn't
+     end the request, the wait carries on */
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == 0 && sleep_calls >= 1 && sleep_ends == 0);
+  CHECK (dev->sleepers == 0);
   auto_finish = 0;
+  sleep_calls = 0;
+  dev->stats.sleeps_asked = dev->stats.sleeps_claimed = 0;
   /* on, UnixLib takes it: EINTR, the file stays marked, its word 0 */
   dev->sleep_on = 1;
   CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
   CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == -V3D_EINTR);
-  CHECK (sleep_calls == 1 && sleep_word == &dev->poll[f][0] && *sleep_word == 0);
-  CHECK (dev->sleep_mask[f] == 1 && dev->sleepers == 1);
+  CHECK (sleep_calls == 1 && sleep_ends == 1 && *sleep_word == 0);
+  CHECK (dev->sleep_mask[f] != 0 && dev->sleepers == 1);
   CHECK (dev->stats.sleeps_asked == 1 && dev->stats.sleeps_claimed == 1);
   /* the job finishes: the word is set, the file unmarked, a wake asked */
   int w0 = wakes;
@@ -1733,6 +1740,11 @@ test_052_sleep (void)
   v3d_close (dev, f);
   auto_finish = 0;
   CHECK (*word == 1 && dev->sleepers == 0);
+  /* (0.56) the requests counted, with their time waiting */
+  CHECK (dev->stats.req_calls[V3D_REQ_SYNCOBJ_WAIT] >= 5 && dev->stats.req_calls[V3D_REQ_SUBMIT_CL] >= 5);
+  CHECK (dev->stats.req_wait_ns[V3D_REQ_SYNCOBJ_WAIT] > 0
+	 && dev->stats.req_wait_ns[V3D_REQ_SYNCOBJ_WAIT] <= dev->stats.req_ns[V3D_REQ_SYNCOBJ_WAIT]);
+  CHECK (dev->stats.req_wait_ns[V3D_REQ_SUBMIT_CL] == 0 && dev->stats.req_calls[V3D_REQ_OTHER] == 0);
   sleep_mode = 0;
   dev->sleep_on = 0;
   teardown ();

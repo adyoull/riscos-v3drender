@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 55		/* 0.55 */
+#define VERSION 56		/* 0.56 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -255,6 +255,89 @@ tick_c (void)
     callback_pending = 1, ahead_due = 1;
 }
 
+/* (0.56) 64-bit by 32-bit division without libgcc (no __aeabi_uldivmod
+   in this freestanding module) */
+static uint64_t
+div64 (uint64_t n, uint32_t d)
+{
+  uint64_t q = 0, r = 0;
+  if (!d)
+    return 0;
+  for (int i = 63; i >= 0; i--)
+    {
+      r = (r << 1) | ((n >> i) & 1);
+      if (r >= d)
+	{
+	  r -= d;
+	  q |= (uint64_t) 1 << i;
+	}
+    }
+  return q;
+}
+
+static void
+req_name (int k)
+{
+  switch (k)			/* a switch: no tables of pointers here */
+    {
+    case V3D_REQ_SUBMIT_CL: write0 ("SUBMIT_CL     "); break;
+    case V3D_REQ_WAIT_BO: write0 ("WAIT_BO       "); break;
+    case V3D_REQ_CREATE_BO: write0 ("CREATE_BO     "); break;
+    case V3D_REQ_MMAP_BO: write0 ("MMAP_BO       "); break;
+    case V3D_REQ_GET_PARAM: write0 ("GET_PARAM     "); break;
+    case V3D_REQ_GET_BO_OFFSET: write0 ("GET_BO_OFFSET "); break;
+    case V3D_REQ_SUBMIT_TFU: write0 ("SUBMIT_TFU    "); break;
+    case V3D_REQ_SUBMIT_CSD: write0 ("SUBMIT_CSD    "); break;
+    case V3D_REQ_GEM_CLOSE: write0 ("GEM_CLOSE     "); break;
+    case V3D_REQ_SYNCOBJ_WAIT: write0 ("SYNCOBJ_WAIT  "); break;
+    case V3D_REQ_SYNCOBJ: write0 ("SYNCOBJ_other "); break;
+    case V3D_REQ_SYNC_FILE: write0 ("SYNC_FILE     "); break;
+    case V3D_REQ_IMPORT: write0 ("IMPORT_MEMORY "); break;
+    case V3D_REQ_PRESENT: write0 ("PRESENT       "); break;
+    case V3D_REQ_RESERVE: write0 ("RESERVE       "); break;
+    default: write0 ("other         "); break;
+    }
+}
+
+/* tenths of a millisecond from ns, as "12.3" */
+static void
+write_ms (uint64_t ns)
+{
+  uint64_t t = div64 (ns, 100000);
+  write_dec ((unsigned) div64 (t, 10));
+  write0 (".");
+  write_dec ((unsigned) (t - div64 (t, 10) * 10));
+}
+
+/* (0.56) *V3DRender requests [zero]: programs' requests by kind */
+static void
+show_requests (void)
+{
+  struct v3d_stats *st = &dev->stats;
+  write0 ("Requests from programs since load (or zero): calls, ms in V3DRender, of which waiting for the GPU, us each");
+  newline ();
+  for (int k = 0; k < V3D_REQS; k++)
+    if (st->req_calls[k])
+      {
+	write0 ("  ");
+	req_name (k);
+	write_dec (st->req_calls[k]);
+	write0 (" calls, ");
+	write_ms (st->req_ns[k]);
+	write0 (" ms (waiting ");
+	write_ms (st->req_wait_ns[k]);
+	write0 (" ms), ");
+	write_dec ((unsigned) div64 (div64 (st->req_ns[k], 1000), st->req_calls[k]));
+	write0 (" us each");
+	newline ();
+      }
+  write0 ("  GPU waits that made OS_UpCall 6: ");
+  write_dec (st->sleeps_asked);
+  write0 (", claimed ");
+  write_dec (st->sleeps_claimed);
+  newline ();
+}
+
 /* (0.52) sleeping waits: *V3DRender sleep on|off (off by default:
    a program on a !MesaLibs before 27test11 doesn't ask again after
    EINTR). (0.53) also RISC3D reason 8's key "sleep" (0/1, -1 the
@@ -279,9 +362,13 @@ sleep_setting (int v)
 }
 
 int
-plat_sleep (volatile uint32_t *word)
+plat_sleep (volatile uint32_t *word, int ends)
 {
-  regs r = {{ 6, (unsigned) word }};	/* UpCall_Sleep, r1 the poll word */
+  /* UpCall_Sleep, r1 the poll word; (0.56) r2 "V3DR" (&52443356): it's
+     V3DRender's GPU wait (MWC serves forwarded SWIs inside it, UnixLib
+     claims only these for its workers); r3 1 if a claim ends the
+     request with EINTR (sleep on), 0 if the wait just carries on */
+  regs r = {{ 6, (unsigned) word, 0x52443356u, (unsigned) ends }};
   if (swix_regs (OS_UpCall, &r))
     return 0;
   return r.r[0] == 0;			/* claimed */
@@ -1980,6 +2067,26 @@ mod_command (int index, const char *tail, int argc)
     {
       while (*tail == ' ')
 	tail++;
+      if ((tail[0] | 32) == 'r' && (tail[1] | 32) == 'e' && (tail[2] | 32) == 'q')
+	{
+	  /* (0.56) requests [zero] */
+	  while (*tail > ' ')
+	    tail++;
+	  while (*tail == ' ')
+	    tail++;
+	  if ((tail[0] | 32) == 'z' && inited)
+	    {
+	      unsigned st = plat_irq_off ();
+	      memset (dev->stats.req_calls, 0, sizeof dev->stats.req_calls);
+	      memset (dev->stats.req_ns, 0, sizeof dev->stats.req_ns);
+	      memset (dev->stats.req_wait_ns, 0, sizeof dev->stats.req_wait_ns);
+	      dev->stats.sleeps_asked = dev->stats.sleeps_claimed = 0;
+	      plat_irq_restore (st);
+	      return 0;
+	    }
+	  show_requests ();
+	  return 0;
+	}
       if ((tail[0] | 32) == 'p' && (tail[1] | 32) == 'r')	/* (0.42) presents */
 	{
 	  show_presents ();

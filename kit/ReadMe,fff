@@ -1,3 +1,8 @@
+V3DRender 0.56: kit 58
+======================
+Same tests as kit 57; Check, Scale and BOFrag load 0.56.
+*V3DRender requests shows each kind of request's calls and time.
+
 V3DRender 0.55: kit 57
 ======================
 Same tests as kit 56; Check, Scale and BOFrag load 0.55.

@@ -212,7 +212,7 @@ v3d_wr (struct v3d_dev *v, int bank, uint32_t off, uint32_t val)
     }
 }
 
-int plat_sleep (volatile uint32_t *w) { (void) w; return 0; }
+int plat_sleep (volatile uint32_t *w, int e) { (void) w; (void) e; return 0; }
 void plat_wake (void) { }
 
 void

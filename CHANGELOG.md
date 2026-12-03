@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.56: request counters; every program wait makes a marked UpCall 6 (3 December 2026)
+
+- **Why:** 0 A.D. (MWC 0.18, riscos-mesa 28test8, GL thread on a worker) found core 0 in V3DRender's wait loop (`plat_wait` after its WFI, +&C278 in 0.55) for 13–20 ms a frame. MWC can't serve the GL thread's forwarded SWIs there.
+  - riscos-mesa's 28test9 polls that wait from user mode now.
+  - Multicore offered to serve forwarded SWIs inside V3DRender's waits, at their UpCall 6, if the UpCall is marked as V3DRender's. UnixLib asked for the same mark: claiming other modules' UpCall 6s broke things.
+  - riscos-mesa asked for per-request wait counters.
+- **The mark:** every wait a program asked for (SYNCOBJ_WAIT, WAIT_BO, the sync-file wait) makes `OS_UpCall 6` before waiting, now with `sleep` off too.
+  - r1 is the wait's poll word.
+  - **r2 = &52443356 ("V3DR")** marks it as V3DRender's.
+  - **r3** says what a claim does:
+    - **1 (`sleep on`):** the request ends with EINTR, as in 0.52–0.55;
+    - **0 (`sleep off`):** after a claim V3DRender checks again and carries on waiting (WFI). The request never ends early.
+  - Unclaimed, as before: the WFI wait.
+  - **A TaskWindow now claims these UpCalls** and runs other tasks while a program in it waits for the GPU. On the Pi, kit 53's V3DJob in a TaskWindow had all 330 of its waits claimed that way, and passed.
+- **`*V3DRender requests [zero]`:** programs' requests by kind (SUBMIT_CL, WAIT_BO, CREATE_BO, SYNCOBJ_WAIT, PRESENT, RESERVE and so on). For each it shows calls, time in V3DRender, the part of it spent waiting for the GPU (at the WFI or the UpCall), and µs each. Then the UpCalls made and claimed.
+  - The times use the ARM's counter (ns), not centiseconds.
+  - It adds `req_calls[16]`, `req_ns[16]` and `req_wait_ns[16]` to the end of the statistics block.
+  - "zero" clears them, with the UpCall counts.
+- **Pi (3 Dec, kit 53's V3DJob in a TaskWindow, 2D on), for example:**
+  - SUBMIT_CL: 229 calls, 6 µs each.
+  - CREATE_BO: 45 calls, 3.3 ms each (page claims).
+  - SYNCOBJ_WAIT: 235 calls, 366 ms, of which 365 ms waiting.
+  - All passed; no timeouts, no MMU errors.
+- **Tests:**
+  - Host: with sleep off the UpCall is made (r3 0) and a claim doesn't end the request; request counts and wait times.
+  - Emulator: r2 "V3DR", r3 1 with sleep on; `*V3DRender requests` and `requests zero`.
+  - Totals: host 5,715, emulator 581,733, all passed. check-pic: 447 GOT entries, 444 moved. Module md5 32bca9bed8d1c5e92b4977db1aa75a25 (the build run on the Pi). Kit 58.
+
 ## 0.55: 64 MB of address space kept, not 256 MB (3 December 2026)
 
 - **The owner's ask:** the 256 MB of address space taken at first use (two 128 MB pieces, kept until RMKill, since 0.43) was too much. Set it to 64 MB.

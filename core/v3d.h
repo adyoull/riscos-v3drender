@@ -57,7 +57,13 @@ enum v3d_bank { V3D_BANK_HUB, V3D_BANK_CORE0, V3D_BANK_SMS, V3D_BANK_BRIDGE, V3D
 
 /* Sizes (fixed tables: nothing is allocated with interrupts off) */
 #define V3D_MAX_FILES 32
-#define V3D_SLEEP_SLOTS 32	/* (0.53) poll words a file (a bit each in sleep_mask) */
+#define V3D_SLEEP_SLOTS 32
+#define V3D_REQS 16		/* (0.56) kinds of request counted: */
+enum { V3D_REQ_SUBMIT_CL, V3D_REQ_WAIT_BO, V3D_REQ_CREATE_BO, V3D_REQ_MMAP_BO,
+       V3D_REQ_GET_PARAM, V3D_REQ_GET_BO_OFFSET, V3D_REQ_SUBMIT_TFU,
+       V3D_REQ_SUBMIT_CSD, V3D_REQ_GEM_CLOSE, V3D_REQ_SYNCOBJ_WAIT,
+       V3D_REQ_SYNCOBJ, V3D_REQ_SYNC_FILE, V3D_REQ_IMPORT, V3D_REQ_PRESENT,
+       V3D_REQ_RESERVE, V3D_REQ_OTHER };	/* (0.53) poll words a file (a bit each in sleep_mask) */
 /* (0.30) BOs and each file's handles are tables that grow (doubling,
    in SVC, swapped in with interrupts off) up to these: indices are 16
    bits. 0.29 had fixed tables of 4096 handles a file and 8192 BOs;
@@ -192,6 +198,12 @@ struct v3d_stats
   /* (0.52) waits that asked UnixLib to run other threads (UpCall 6),
      and how many it took (the request then ended with EINTR) */
   uint32_t sleeps_asked, sleeps_claimed;
+  /* (0.56) per kind of request (V3D_REQ_*): calls, time inside V3DRender
+     and the part of it spent waiting for the GPU (WFI or UpCall 6),
+     programs' files only. A wait's time includes anything served inside
+     it (MWC 0.19 at the UpCall). */
+  uint32_t req_calls[V3D_REQS];
+  uint64_t req_ns[V3D_REQS], req_wait_ns[V3D_REQS];
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -288,6 +300,7 @@ struct v3d_dev
      marked word is set when any job finishes, its wait's deadline
      passes, or the file closes. */
   int sleep_on;				/* *V3DRender sleep on|off (off by default) */
+  uint64_t wait_ns;			/* (0.56) time in the wait loop, all waits */
   int sleepers;				/* words marked, all files */
   uint32_t sleep_mask[V3D_MAX_FILES];	/* marked words, a bit each */
   uint8_t sleep_next[V3D_MAX_FILES];

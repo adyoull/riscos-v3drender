@@ -907,11 +907,64 @@ union v3d_args
   uint8_t bytes[160];
 };
 
+static int ioctl_body (struct v3d_dev *v3d, int f, uint32_t request, void *arg);
+
+/* (0.56) the kind of request, for the counts (V3D_REQ_* in v3d.h) */
+static int
+req_kind (uint32_t request)
+{
+  uint32_t type = _IOC_TYPE (request), nr = _IOC_NR (request);
+  if (type == DRM_IOCTL_BASE && nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END)
+    switch (nr - DRM_COMMAND_BASE)
+      {
+      case DRM_V3D_SUBMIT_CL: return V3D_REQ_SUBMIT_CL;
+      case DRM_V3D_WAIT_BO: return V3D_REQ_WAIT_BO;
+      case DRM_V3D_CREATE_BO: return V3D_REQ_CREATE_BO;
+      case DRM_V3D_MMAP_BO: return V3D_REQ_MMAP_BO;
+      case DRM_V3D_GET_PARAM: return V3D_REQ_GET_PARAM;
+      case DRM_V3D_GET_BO_OFFSET: return V3D_REQ_GET_BO_OFFSET;
+      case DRM_V3D_SUBMIT_TFU: return V3D_REQ_SUBMIT_TFU;
+      case DRM_V3D_SUBMIT_CSD: return V3D_REQ_SUBMIT_CSD;
+      }
+  else if (type == DRM_IOCTL_BASE)
+    switch (nr)
+      {
+      case 0x09: return V3D_REQ_GEM_CLOSE;
+      case 0xC3: return V3D_REQ_SYNCOBJ_WAIT;
+      case 0xBF: case 0xC0: case 0xC1: case 0xC2: case 0xC4: case 0xC5:
+	return V3D_REQ_SYNCOBJ;
+      }
+  else if (type == DRM_RISCOS_BASE)
+    switch (nr)
+      {
+      case 0x00: case 0x01: return V3D_REQ_SYNC_FILE;
+      case 0x02: return V3D_REQ_IMPORT;
+      case 0x04: return V3D_REQ_PRESENT;
+      case 0x05: return V3D_REQ_RESERVE;
+      }
+  return V3D_REQ_OTHER;
+}
+
 int
 v3d_ioctl (struct v3d_dev *v3d, int f, uint32_t request, void *arg)
 {
   if (!v3d_file_valid (v3d, f))
     return -V3D_EINVAL;
+  if (v3d_internal_file (v3d, f))
+    return ioctl_body (v3d, f, request, arg);
+  int k = req_kind (request);
+  uint64_t t0 = plat_time_ns ();	/* the counter (ns), not centiseconds */
+  uint64_t w0 = v3d->wait_ns;
+  int ret = ioctl_body (v3d, f, request, arg);
+  v3d->stats.req_calls[k]++;
+  v3d->stats.req_ns[k] += plat_time_ns () - t0;
+  v3d->stats.req_wait_ns[k] += v3d->wait_ns - w0;
+  return ret;
+}
+
+static int
+ioctl_body (struct v3d_dev *v3d, int f, uint32_t request, void *arg)
+{
   if (!v3d_internal_file (v3d, f))
     {
       /* (0.48) the reserve waits for a quiet moment, and for a program:
