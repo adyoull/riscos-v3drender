@@ -45,7 +45,8 @@ raised for those.
 `V3DRender_Info` r4 is the most the buffer area may grow to, in bytes
 (load option `Size <MB>` or `V3DRender$Size`; 1 GB by default since
 0.39, 256 MB in 0.09-0.38). Since 0.39 the area is made in pieces of 128
-MB as BOs need them (each BO fits in one piece, so a BO can be at most
+MB as BOs need them (0.55: the first is 64 MB, and only it is kept; 0.43-0.54
+kept the first two, 256 MB, from first use) (each BO fits in one piece, so a BO can be at most
 128 MB), and pieces other than the first are given back when they are
 empty and no program has the GPU open. `V3DRender$Size` is read at load
 and again at first use. Since 0.35 the area is made when the GPU is first used:

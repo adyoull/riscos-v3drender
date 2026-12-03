@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 54		/* 0.54 */
+#define VERSION 55		/* 0.55 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -2342,11 +2342,14 @@ mod_command (int index, const char *tail, int argc)
     write0 (" in ");
     write_dec (pieces);
     write0 (pieces == 1 ? " piece" : " pieces");
-    if (dev->seg_shift && dev->seg_base[0] && dev->seg_pages[0] < (1u << dev->seg_shift)
-	&& dev->seg_pages[0] < dev->area_pages)
+    /* (0.55) the first piece is asked for at 64 MB at most */
+    uint32_t asked = dev->area_pages < (1u << dev->seg_shift) ? dev->area_pages : 1u << dev->seg_shift;
+    if (asked > 16384)
+      asked = 16384;
+    if (dev->seg_shift && dev->seg_base[0] && dev->seg_pages[0] < asked)
       {
 	write0 (" (RISC OS gave less than the ");
-	write_dec ((dev->area_pages < (1u << dev->seg_shift) ? dev->area_pages : 1u << dev->seg_shift) * 4);
+	write_dec (asked * 4);
 	write0 (" asked for)");
       }
     if (dev->stats.segs_grown)

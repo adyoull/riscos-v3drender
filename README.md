@@ -6,7 +6,7 @@ runs in the program and sends its work to V3DRender, as it sends it to
 Linux's v3d driver through a DRM device. RISC3D lists V3DRender as the
 machine's 3D driver.
 
-**Version 0.54, 2 December 2026.** Tested on a Raspberry Pi 4 under native
+**Version 0.55, 3 December 2026.** Tested on a Raspberry Pi 4 under native
 RISC OS 5:
 
 - Mesa's v3d driver (Mesa 26.1.6, through riscos-mesa) draws with it:
@@ -201,9 +201,9 @@ Load options (0.09), in any order:
 - `Size <MB>` (or `Size=<MB>`): the most the buffer area may grow to,
   16 to 2048 MB. Without it, the system variable `V3DRender$Size` (MB),
   read at load and again when a program first uses the GPU, else **1
-  GB** (0.39; 256 MB before). The area is made in 128 MB pieces as
-  buffers need them, and pieces that empty go back when no program has
-  the GPU open; it is address space only: memory is taken as buffers are
+  GB** (0.39; 256 MB before). The area is made in pieces as buffers
+  need them: 64 MB first (0.55), then 128 MB each. Pieces after the
+  first go back when they empty and no program has the GPU open; it is address space only: memory is taken as buffers are
   made and given back when they are freed. If the address space can't
   take the first piece, it is halved until it fits (down to 16 MB).
 - `Piece <MB>`: the pieces' size, 16 to 128 MB (0.39; for tests).

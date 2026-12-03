@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.55: 64 MB of address space kept, not 256 MB (3 December 2026)
+
+- **The owner's ask:** the 256 MB of address space taken at first use (two 128 MB pieces, kept until RMKill, since 0.43) was too much. Set it to 64 MB.
+- **0.55:**
+  - The first piece is made at 64 MB. Its slot stays 128 MB, so later pieces are numbered and sized as before.
+  - The second piece is no longer made at first use.
+  - Only the first piece is kept: `V3D_SEGS_KEPT` 1, was 2.
+  - More pieces (128 MB each, halved down to 16 MB if RISC OS refuses) are made as buffers need them, and given back when no program has the GPU open, as since 0.39.
+  - So the address space held when idle is 64 MB.
+  - A buffer over 64 MB goes into a later 128 MB piece, so the largest buffer is still 128 MB.
+- **The trade-off (why 0.43 kept 256 MB):** a big game started long after start-up, when RISC OS may not make another 128 MB area, gets smaller pieces (down to 16 MB) or, at worst, refusals. 0.43's halving and its "RISC OS wouldn't make another piece" line show this happening.
+- **`*V3DRender`:** "RISC OS gave less than the N asked for" now compares the first piece with the 64 MB asked for.
+- **Tests:**
+  - Host `test_039_area`: one piece kept; the rest given back.
+  - Emulator:
+    - 0.30: a 64 MB first piece; a 32 MB clamp now says "gave less than the 65536";
+    - 0.35: one piece plus the page table;
+    - 0.39 and 0.43: one piece to start; the others given back.
+  - Totals: host 5,711, emulator 581,292, all passed. The full run first failed 3 old 128 MB first-piece checks in `main()`; I fixed them and ran `main()` again (70,860, 0 failed). check-pic: 424 GOT entries, 421 moved. Module md5 27b6af33961c0d3c947a8e98fb384dd0. Kit 57.
+- **Pi (3 Dec, this module, from `$.Test.V55`):**
+  - At first use (`2D on`): "address space taken now 65536 in 1 piece".
+  - V3DJob made 100 buffers of 1 MB in a TaskWindow: "1 added as buffers needed them".
+  - When it ended: "1 given back", leaving 65536 in 1 piece again.
+  - The GPU folder's 0.54 was loaded again afterwards.
+
 ## 0.54: the GPU's page table is made even when no free 4 MB is left (2 December 2026)
 
 - **What happened on 2 Dec (Pi):** after a morning of RMLoads, a newly loaded V3DRender couldn't make its 4 MB page table: "There isn't 4 MB of contiguous memory for the GPU's page table".

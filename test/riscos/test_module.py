@@ -611,7 +611,7 @@ def main():
     check(m.core.get(R["CTL_INT_MSK_CLR"]) not in (None, 0), "interrupts unmasked")
     print("  areas: buffers %d pages at &%08X, page table at physical &%X"
           % (bo_area["pages"], bo_area["base"], pt_pa))
-    check(bo_area["pages"] == 32768, "the buffer area's first piece is 128 MB (0.39)")
+    check(bo_area["pages"] == 16384, "the buffer area's first piece is 64 MB (0.55; 128 MB in 0.39-0.54)")
     check(pt_pa >= GB and all(pt["claimed"][i] == pt_pa + i * 4096 for i in range(1024)),
           "the page table is above 1 GB and contiguous (0.12)")
     check(m.mem12 and m.mem12[0][0] == 12 | 1 << 9 and m.mem12[0][2] == GB,
@@ -619,7 +619,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 54 and out[8] != 0, "version 0.54, statistics in r8")
+    check(out[0] == 55 and out[8] != 0, "version 0.55, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -1228,10 +1228,10 @@ def main():
         mod3.finalise()
         return err, pages[0] if pages else None
     check(area_after("NoWFI Size 64") == (None, 16384), "Size 64: a 64 MB area")
-    check(area_after("Size=128 NoWFI") == (None, 32768), "Size=128: a 128 MB area")
+    check(area_after("Size=128 NoWFI") == (None, 16384), "Size=128: a first piece of 64 MB (0.55)")
     check(area_after("", "32") == (None, 8192), "V3DRender$Size 32: a 32 MB area")
     check(area_after("Size 64", "32") == (None, 16384), "the option over the variable")
-    check(area_after("Size 1024") == (None, 32768), "(0.39) Size 1024: a first piece of 128 MB")
+    check(area_after("Size 1024") == (None, 16384), "(0.55) Size 1024: a first piece of 64 MB")
 
     # (0.12) a 1 GB Pi (nothing above 1 GB), and a RISC OS older than 5.29
     for what, setup in (("a 1 GB Pi", lambda m: setattr(m, "high_limit", GB >> 12)),
@@ -1916,7 +1916,7 @@ def test_035_first_use(data):
     f = out[0]
     mod.swi(2, {0: f})
     out, e = mod.swi(1, {0: 0})
-    check(e is None and len(m.areas) == 3, "(0.35) taken once (0.43: two pieces and the page table)")
+    check(e is None and len(m.areas) == 2, "(0.35) taken once (0.55: one piece and the page table)")
     mod.swi(2, {0: out[0]})
     check(mod.finalise() is None and not m.areas and m.vector is None, "(0.35) finalised")
 
@@ -2048,19 +2048,19 @@ def test_030_clamp(data):
     mod = Module(m, data, 0x20010000)
     check(initialise(mod, "NoWFI") is None, "loads")
     bo = [a for a in m.areas.values() if a["name"] == "V3DRender buffers"][0]
-    check(bo["got"] == 128 << 20, "(0.30) the buffer area's first piece is the 128 MB asked for (%x)" % bo["got"])
+    check(bo["got"] == 64 << 20, "(0.55) the buffer area's first piece is the 64 MB asked for (%x)" % bo["got"])
     check(m.da_clamps[1] == 0x8000000 and (0, 0xFFFFFFFF, 0) != m.clamp_calls[0]
           and m.clamp_calls[0][1] == 0xFFFFFFFF and m.clamp_calls[-1][1] == 0x8000000,
           "(0.30) the clamp lifted, then put back (%s)" % m.clamp_calls)
     m.output = ""
     mod.command("V3DRender")
-    check("Buffer memory (KB):    up to 1048576; address space taken now 262144 in 2 pieces\n" in m.output.replace("\r", "")
+    check("Buffer memory (KB):    up to 1048576; address space taken now 65536 in 1 piece\n" in m.output.replace("\r", "")
           and "buffers (BOs):" in m.output and "of 1023 (grows to 65535)" in m.output,
           "(0.30) *V3DRender: the area and the BO table")
     mod.finalise(0)
     # a clamp it can't lift (an older OS): it uses what it got, and says so
     m = Pi4()
-    m.da_clamps = [0xFFFFFFFF, 0x4000000, 0xFFFFF000]
+    m.da_clamps = [0xFFFFFFFF, 0x2000000, 0xFFFFF000]
     real_swi = m.dynamic_area
     def no8(number, r, out):
         if r[0] == 8:
@@ -2068,10 +2068,10 @@ def test_030_clamp(data):
         return real_swi(number, r, out)
     m.dynamic_area = no8
     mod = Module(m, data, 0x20010000)
-    check(initialise(mod, "NoWFI") is None, "loads with a 64 MB clamp")
+    check(initialise(mod, "NoWFI") is None, "loads with a 32 MB clamp")
     m.output = ""
     mod.command("V3DRender")
-    check("Buffer memory (KB):    up to 1048576; address space taken now 131072 in 2 pieces (RISC OS gave less than the 131072 asked for)" in m.output,
+    check("Buffer memory (KB):    up to 1048576; address space taken now 32768 in 1 piece (RISC OS gave less than the 65536 asked for)" in m.output,
           "(0.30) *V3DRender says the area is smaller than asked (%s)"
           % [l for l in m.output.splitlines() if "Buffer memory" in l])
     o, e = mod.swi(0, {})
@@ -2094,8 +2094,8 @@ def test_039_grow(data):
     o, e = mod.swi(0, {})
     check(o[4] == 48 << 20, "(0.39) V3DRender$Size read at first use: %d MB" % (o[4] >> 20))
     names = sorted(a["name"] for a in m.areas.values() if a["name"].startswith("V3DRender buffers"))
-    check(names == ["V3DRender buffers", "V3DRender buffers 2"],
-          "(0.43) two pieces to start: %s" % names)
+    check(names == ["V3DRender buffers"],
+          "(0.55) one piece to start (0.43-0.54: two): %s" % names)
     A = SCRATCH + 0x8000
 
     def ioctl(req, payload):
@@ -2130,7 +2130,7 @@ def test_039_grow(data):
     m.output = ""
     mod.command("V3DRender")
     txt = m.output.replace("\r", "")
-    check("up to 49152; address space taken now 49152 in 3 pieces (1 added as buffers needed them, 0 given back)" in txt,
+    check("up to 49152; address space taken now 49152 in 3 pieces (2 added as buffers needed them, 0 given back)" in txt,
           "(0.39) *V3DRender: the pieces: %s" % [l for l in txt.splitlines() if "Buffer memory" in l])
     check("    file " in txt and ": 36864 KB" in txt, "(0.39) *V3DRender: each file's buffers: %s"
           % [l for l in txt.splitlines() if l.startswith("    file")])
@@ -2141,8 +2141,8 @@ def test_039_grow(data):
     check(len(names) == 3, "(0.39) pieces kept while a program has the GPU open")
     mod.swi(2, {0: f})
     names = sorted(a["name"] for a in m.areas.values() if a["name"].startswith("V3DRender buffers"))
-    check(names == ["V3DRender buffers", "V3DRender buffers 2"],
-          "(0.43) empty pieces after the second given back with the last program: %s" % names)
+    check(names == ["V3DRender buffers"],
+          "(0.55) empty pieces after the first given back with the last program: %s" % names)
     mod.finalise(0)
     check(not [a for a in m.areas.values() if a["name"].startswith("V3DRender")], "(0.39) all gone at the end")
 
@@ -2171,7 +2171,7 @@ def test_043_area_room(data):
     def pieces():
         return sorted((a["name"], a["pages"]) for a in m.areas.values() if a["name"].startswith("V3DRender buffers"))
 
-    check([p for _, p in pieces()] == [8192, 8192], "(0.43) two 32 MB pieces at first use: %s" % pieces())
+    check([p for _, p in pieces()] == [8192], "(0.55) one 32 MB piece at first use: %s" % pieces())
     check(bo(20)[0] == 0 and bo(20)[0] == 0, "(0.43) one BO in each")
     m.da_room = 16 << 20                        # only 16 MB of address space left
     ret, off = bo(14)
@@ -2404,7 +2404,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.54: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.55: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

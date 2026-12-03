@@ -128,7 +128,7 @@ static void unpool (struct v3d_dev *v3d, uint32_t first, uint32_t n);
    back to RISC OS (when no program has the GPU open; the pool is empty
    by then). (0.43) Not the second either: made at first use while the
    address space has room, and kept, as 0.38's 256 MB was */
-#define V3D_SEGS_KEPT 2
+#define V3D_SEGS_KEPT 1		/* (0.55; 2 in 0.43-0.54) */
 void
 v3d_area_shrink (struct v3d_dev *v3d)
 {

@@ -2707,14 +2707,14 @@ test_039_area (void)
   ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &g);
   CHECK (shrinks == 0);			/* a program still has it open */
   v3d_close (dev, f);
-  /* (0.43) the first two pieces are kept */
-  CHECK (shrinks == 2 && dev->seg_base[1] && !dev->seg_base[2] && !dev->seg_base[3]
+  /* (0.55) only the first piece is kept (0.43-0.54: the first two) */
+  CHECK (shrinks == 3 && !dev->seg_base[1] && !dev->seg_base[2] && !dev->seg_base[3]
 	 && dev->seg_base[0] == area);
   /* the kept one used again, later ones made again when needed */
   f = v3d_open (dev, 5);
   uint32_t a = bo_new (f, 3000 * 4096, 0), b = bo_new (f, 3000 * 4096, &off[1]),
     c3 = bo_new (f, 3000 * 4096, &off[2]);
-  CHECK (grows == 4 && (off[1] >> 24) == 1 && (off[2] >> 24) == 2);
+  CHECK (grows == 5 && (off[1] >> 24) == 1 && (off[2] >> 24) == 2);
   (void) c3;
   (void) a; (void) b;
   v3d_close (dev, f);

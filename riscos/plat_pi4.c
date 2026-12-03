@@ -991,6 +991,11 @@ pi4_memory (struct v3d_dev *v3d)
   pi4.seg_shift = shift;
   pi4_area_clamp = 0;
   uint32_t first = total < (1u << shift) ? total : 1u << shift;
+  /* (0.55) the first piece is 64 MB, not 128 (owner: 256 MB of address
+     space taken at start-up was too much); its slot stays 128 MB, so
+     later pieces (128 MB, for buffers over 64 MB too) number as before */
+  if (first > 16384)
+    first = 16384;
   for (uint32_t pages = first; pages >= 4096; pages /= 2)
     if (!(e = seg_create (0, pages)))
       break;
@@ -1043,11 +1048,9 @@ pi4_memory (struct v3d_dev *v3d)
     v3d->seg_base[i] = 0, v3d->seg_pages[i] = 0;
   v3d->seg_base[0] = pi4.seg[0].base;
   v3d->seg_pages[0] = pi4.seg[0].pages;
-  /* (0.43) the second piece's address space taken now too (256 MB, as
-     0.38 took at load), while there's more likely to be room; kept
-     (v3d_area_shrink gives back only pieces after it) */
-  if (v3d->nsegs > 1)
-    plat_area_grow (v3d, 1);
+  /* (0.43-0.54 made the second 128 MB piece here too and kept it: 256
+     MB of address space from first use. (0.55) No longer: 64 MB is kept;
+     more is made when buffers need it and given back afterwards.) */
   return 0;
 }
 
