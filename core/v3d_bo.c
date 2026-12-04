@@ -952,26 +952,47 @@ bo_gpu_busy (struct v3d_dev *v3d, const struct v3d_bo *b)
    ends here), and each invalidate of a big BO costs real time (0.15:
    YSFlight's 9 jobs a frame invalidated its whole frame 9 times). */
 void
-v3d_file_caches (struct v3d_dev *v3d, int f)
+v3d_file_caches (struct v3d_dev *v3d, int f, int caller)
 {
   struct v3d_file *file = &v3d->files[f];
   if (!file->nstale)
     return;
   uint32_t left = 0;
+  int is_caller = -1;			/* (0.59) asked only if it matters */
   uint64_t t0 = plat_time_ns ();
   for (uint32_t h = 1; h < file->nhandles; h++)
     {
       int bo = file->handles[h];
       if (!bo || !v3d->bos[bo].stale)
 	continue;
-      if (bo_gpu_busy (v3d, &v3d->bos[bo]))
+      struct v3d_bo *b = &v3d->bos[bo];
+      if (b->task_local)
+	{
+	  /* (0.59) memory in the program's application slot: by address
+	     only while that program is the one mapped (a probe from
+	     another task's context would touch the wrong memory) */
+	  if (is_caller < 0)
+	    is_caller = caller && plat_file_is_caller (v3d, f);
+	  if (!is_caller)
+	    {
+	      left++;
+	      continue;
+	    }
+	}
+      if (bo_gpu_busy (v3d, b))
 	{
 	  left++;
 	  v3d->stats.cache_deferred++;
 	  continue;
 	}
-      plat_cache_inval (v3d_bo_cpu (v3d, bo), v3d->bos[bo].npages * V3D_PAGE);
-      v3d->bos[bo].stale = 0;
+      if (caller)
+	plat_cache_inval (v3d_bo_cpu (v3d, bo), b->npages * V3D_PAGE);
+      else
+	{
+	  plat_cache_inval_shared (v3d_bo_cpu (v3d, bo), b->npages * V3D_PAGE);
+	  v3d->stats.pub_shared_invals++;
+	}
+      b->stale = 0;
       v3d->stats.cache_invals++;
     }
   v3d->stats.cache_ns += plat_time_ns () - t0;

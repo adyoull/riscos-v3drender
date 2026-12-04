@@ -1,3 +1,9 @@
+V3DRender 0.59: kit 61
+======================
+Check, Scale and BOFrag load 0.59. V3DJob adds test 20: the published
+fences (DRM_IOCTL_RISCOS_FENCES), a 1080p frame seen done from user mode
+with no SWI, then a CPU-cached one read straight after.
+
 V3DRender 0.58: kit 60
 ======================
 Same tests as kit 59; Check, Scale and BOFrag load 0.58.

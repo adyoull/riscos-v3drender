@@ -56,4 +56,19 @@ void plat_log (struct v3d_dev *v3d, const char *msg, uint32_t value);
    can be had. Not with interrupts off. */
 void *plat_dump_buffer (uint32_t bytes);
 
+/* (0.59) published fences: the area, made or grown to at least `bytes`
+   (user mode may read it, every task, every core; its address never
+   changes once made), 0 if RISC OS won't; an entry written as one
+   64-bit store; the CPU caches cleaned and invalidated by address for
+   every core (not the whole-cache operation, which is this core's
+   only); whether the program that opened file f is the one calling
+   now (its application slot is mapped); and a call into v3d_service
+   asked for soon (from the interrupt: a callback) */
+void *plat_pub_area (uint32_t bytes);
+void plat_store64 (volatile void *p, uint32_t lo, uint32_t hi);
+void plat_cache_inval_shared (const void *p, uint32_t bytes);
+int plat_file_is_caller (struct v3d_dev *v3d, int f);
+int plat_task_local (uintptr_t address);
+void plat_later (void);
+
 #endif

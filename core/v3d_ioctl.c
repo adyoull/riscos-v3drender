@@ -48,6 +48,115 @@ lookup_syncobj (struct v3d_dev *v3d, int file, uint32_t handle)
   return s->used ? s : 0;
 }
 
+/* ---- (0.59) published fences (DRM_IOCTL_RISCOS_FENCES) ----
+   A file's syncobj and BO entries are written here, in its requests, as
+   they change; done[] by the scheduler (v3d_pub_done). Nothing is
+   written for a file until it asks for the area. */
+
+static uint8_t *
+pub_file (struct v3d_dev *v3d, int f)
+{
+  return v3d->pub + V3D_PUB_FILE0 + (uint32_t) f * V3D_PUB_FILE_BYTES;
+}
+
+static int
+pub_on (struct v3d_dev *v3d, int f)
+{
+  return v3d->pub && f >= 0 && f < V3D_MAX_FILES && v3d->files[f].used
+    && v3d->files[f].pub_on;
+}
+
+void
+v3d_pub_sync (struct v3d_dev *v3d, int f, uint32_t h)
+{
+  if (!pub_on (v3d, f) || h == 0 || h >= V3D_MAX_SYNCOBJS)
+    return;
+  const struct v3d_syncobj *s = &v3d->files[f].syncobjs[h];
+  uint32_t seq = 0, info = 0;
+  if (s->used && s->has_fence)
+    {
+      seq = s->f.seq;
+      info = DRM_RISCOS_FENCE_HAS | (s->f.q & 7);
+    }
+  plat_store64 (pub_file (v3d, f) + h * 8, seq, info);
+}
+
+void
+v3d_pub_bo (struct v3d_dev *v3d, int bo)
+{
+  const struct v3d_bo *b = &v3d->bos[bo];
+  if (!pub_on (v3d, b->file) || b->handle == 0 || b->handle >= V3D_PUB_BOS)
+    return;
+  volatile uint32_t *e = (volatile uint32_t *)
+    (pub_file (v3d, b->file) + V3D_PUB_SYNC_BYTES + b->handle * V3D_PUB_BO_STRIDE);
+  for (int q = 0; q < V3D_NQ; q++)
+    e[q] = b->last[q];
+}
+
+static void
+pub_bo_clear (struct v3d_dev *v3d, int f, uint32_t h)
+{
+  if (!pub_on (v3d, f) || h == 0 || h >= V3D_PUB_BOS)
+    return;
+  volatile uint32_t *e = (volatile uint32_t *)
+    (pub_file (v3d, f) + V3D_PUB_SYNC_BYTES + h * V3D_PUB_BO_STRIDE);
+  for (int q = 0; q < V3D_PUB_BO_STRIDE / 4; q++)
+    e[q] = 0;
+}
+
+static int
+fences (struct v3d_dev *v3d, int f, struct drm_riscos_fences *args)
+{
+  if (v3d_internal_file (v3d, f))
+    return -V3D_EINVAL;
+  uint32_t need = V3D_PUB_FILE0 + ((uint32_t) f + 1) * V3D_PUB_FILE_BYTES;
+  if (v3d->pub_bytes < need)
+    {
+      uint8_t *p = plat_pub_area (need);
+      if (!p)
+	return -V3D_ENOMEM;
+      if (!v3d->pub)
+	{
+	  /* the first: done[] starts at 0 (nothing done, as far as a
+	     reader can tell) with every queue held, so v3d_service does
+	     the cache work for jobs already finished before moving it on */
+	  memset (p, 0, V3D_PUB_FILE0);
+	  ((volatile uint32_t *) p)[0] = V3D_PUB_VERSION;
+	  plat_barrier ();
+	  unsigned s = plat_irq_off ();
+	  v3d->pub = p;
+	  for (int q = 0; q < V3D_NQ; q++)
+	    v3d->pub_hold[q] = 1;
+	  v3d->pub_due = 1;
+	  plat_irq_restore (s);
+	}
+      v3d->pub_bytes = need;
+    }
+  struct v3d_file *file = &v3d->files[f];
+  if (!file->pub_on)
+    {
+      memset (pub_file (v3d, f), 0, V3D_PUB_FILE_BYTES);
+      file->pub_on = 1;
+      for (uint32_t h = 1; h < V3D_MAX_SYNCOBJS; h++)
+	v3d_pub_sync (v3d, f, h);
+      for (uint32_t h = 1; h < file->nhandles && h < V3D_PUB_BOS; h++)
+	if (file->handles[h])
+	  v3d_pub_bo (v3d, file->handles[h]);
+      plat_barrier ();
+    }
+  v3d_service (v3d);
+  args->base = (uint64_t) (uintptr_t) v3d->pub;
+  args->done_offset = V3D_PUB_DONE;
+  args->syncobj_offset = V3D_PUB_FILE0 + (uint32_t) f * V3D_PUB_FILE_BYTES;
+  args->syncobj_count = V3D_MAX_SYNCOBJS;
+  args->bo_offset = args->syncobj_offset + V3D_PUB_SYNC_BYTES;
+  args->bo_count = V3D_PUB_BOS;
+  args->bo_stride = V3D_PUB_BO_STRIDE;
+  args->version = V3D_PUB_VERSION;
+  args->pad = 0;
+  return 0;
+}
+
 /* ---- v3d_drv.c ---- */
 
 static int
@@ -149,6 +258,12 @@ v3d_close (struct v3d_dev *v3d, int f)
     plat_irq_restore (s);
   }
   struct v3d_file *file = &v3d->files[f];
+  if (pub_on (v3d, f))
+    {
+      /* (0.59) a reader that's still looking sees no fences: it asks */
+      file->pub_on = 0;
+      memset (pub_file (v3d, f), 0, V3D_PUB_FILE_BYTES);
+    }
   for (uint32_t h = 1; h < file->nhandles; h++)
     if (file->handles[h])
       v3d_bo_put (v3d, file->handles[h]);
@@ -196,6 +311,8 @@ create_bo (struct v3d_dev *v3d, int f, struct drm_v3d_create_bo *args)
   if (v3d->files[f].pages > v3d->files[f].peak)
     v3d->files[f].peak = v3d->files[f].pages;	/* (0.51) */
   v3d->files[f].handles[h] = (uint16_t) bo;
+  v3d->bos[bo].handle = (uint16_t) h;	/* (0.59) */
+  v3d_pub_bo (v3d, bo);
   args->handle = h;
   args->offset = v3d_bo_offset (v3d, bo);
   return 0;
@@ -218,6 +335,8 @@ import_memory (struct v3d_dev *v3d, int f, struct drm_riscos_import_memory *args
     return ret;
   v3d->bos[bo].file = (int16_t) f;
   v3d->bos[bo].nocache = (args->flags & DRM_RISCOS_IMPORT_UNCACHED) != 0;
+  /* (0.59) in the application slot: only this program's context sees it */
+  v3d->bos[bo].task_local = (uint8_t) plat_task_local ((uintptr_t) args->address);
   /* (0.40) the CPU won't write it: clean it once, now, and not before
      each job; won't read it: no invalidate after each */
   v3d->bos[bo].no_cpu_writes = (args->flags & DRM_RISCOS_IMPORT_NO_CPU_WRITES) != 0;
@@ -229,6 +348,8 @@ import_memory (struct v3d_dev *v3d, int f, struct drm_riscos_import_memory *args
       v3d->bos[bo].no_cpu_writes = 1;
     }
   v3d->files[f].handles[h] = (uint16_t) bo;
+  v3d->bos[bo].handle = (uint16_t) h;	/* (0.59) */
+  v3d_pub_bo (v3d, bo);
   args->handle = h;
   args->offset = v3d_bo_offset (v3d, bo);
   return 0;
@@ -313,6 +434,9 @@ gem_close (struct v3d_dev *v3d, int f, struct drm_gem_close *args)
   if (!bo)
     return -V3D_EINVAL;
   v3d->files[f].handles[args->handle] = 0;
+  pub_bo_clear (v3d, f, args->handle);	/* (0.59) */
+  if (v3d->bos[bo].file == f && v3d->bos[bo].handle == args->handle)
+    v3d->bos[bo].handle = 0;
   v3d_service (v3d);
   v3d_bo_put (v3d, bo);
   return 0;
@@ -380,13 +504,17 @@ static void
 attach_fences (struct v3d_dev *v3d, int f, struct v3d_job *job, uint32_t out_sync)
 {
   for (uint32_t i = 0; i < job->nbos; i++)
-    v3d->bos[job->bos[i]].last[job->q] = job->seq;
+    {
+      v3d->bos[job->bos[i]].last[job->q] = job->seq;
+      v3d_pub_bo (v3d, job->bos[i]);	/* (0.59) */
+    }
   struct v3d_syncobj *s = lookup_syncobj (v3d, f, out_sync);
   if (s)
     {
       s->has_fence = 1;
       s->f.q = job->q;
       s->f.seq = job->seq;
+      v3d_pub_sync (v3d, f, out_sync);	/* (0.59) before the request returns */
     }
 }
 
@@ -520,6 +648,7 @@ v3d_signal_syncobj (struct v3d_dev *v3d, int f, uint32_t handle)
       s->has_fence = 1;
       s->f.q = V3D_RENDER;
       s->f.seq = 0;			/* nothing to wait for */
+      v3d_pub_sync (v3d, f, handle);	/* (0.59) */
     }
 }
 
@@ -759,6 +888,7 @@ syncobj_create (struct v3d_dev *v3d, int f, struct drm_syncobj_create *args)
   memset (&t[h], 0, sizeof t[h]);
   t[h].used = 1;
   t[h].has_fence = (args->flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0;
+  v3d_pub_sync (v3d, f, h);		/* (0.59) */
   args->handle = h;
   return 0;
 }
@@ -813,6 +943,7 @@ syncobj_array (struct v3d_dev *v3d, int f, struct drm_syncobj_array *args, int s
       s->has_fence = (uint8_t) signal;
       s->f.q = 0;
       s->f.seq = 0;
+      v3d_pub_sync (v3d, f, h[i]);	/* (0.59) */
     }
   return 0;
 }
@@ -851,6 +982,7 @@ syncobj_handle (struct v3d_dev *v3d, int f, struct drm_syncobj_handle *args, int
     return -V3D_EINVAL;
   s->has_fence = 1;
   s->f = v3d->sync_files[i];
+  v3d_pub_sync (v3d, f, args->handle);	/* (0.59) */
   return 0;
 }
 
@@ -904,6 +1036,7 @@ union v3d_args
   struct drm_riscos_file_stats file_stats;
   struct drm_riscos_present present;
   struct drm_riscos_reserve reserve;	/* (0.49) */
+  struct drm_riscos_fences fences;	/* (0.59) */
   uint8_t bytes[160];
 };
 
@@ -1009,7 +1142,10 @@ ioctl_body (struct v3d_dev *v3d, int f, uint32_t request, void *arg)
 	  struct v3d_syncobj *s = lookup_syncobj (v3d, f, a.syncobj_destroy.handle);
 	  ret = a.syncobj_destroy.pad ? -V3D_EINVAL : !s ? -V3D_EINVAL : 0;
 	  if (!ret)
-	    s->used = 0;
+	    {
+	      s->used = 0;
+	      v3d_pub_sync (v3d, f, a.syncobj_destroy.handle);	/* (0.59) */
+	    }
 	  break;
 	}
       case 0xC1: ret = syncobj_handle (v3d, f, &a.syncobj_handle, 1); break;
@@ -1029,6 +1165,7 @@ ioctl_body (struct v3d_dev *v3d, int f, uint32_t request, void *arg)
 	ret = v3d_internal_file (v3d, f) ? -V3D_EINVAL : v3d_present (v3d, f, &a.present);
 	break;
       case 0x05: ret = v3d_reserve (v3d, f, &a.reserve); break;	/* (0.49) */
+      case 0x06: ret = fences (v3d, f, &a.fences); break;	/* (0.59) */
       }
   /* (0.11) whatever the request, the file's cached and imported BOs that
      jobs have written are invalidated before it returns: a wait that saw
@@ -1036,7 +1173,7 @@ ioctl_body (struct v3d_dev *v3d, int f, uint32_t request, void *arg)
   if (v3d->files[f].nstale || v3d->retired)
     {
       v3d_service (v3d);
-      v3d_file_caches (v3d, f);
+      v3d_file_caches (v3d, f, 1);	/* (0.59) the application slot's only if it's the caller's */
     }
 
   if ((ret == 0 || ret == -V3D_ETIME) && (dir & _IOC_READ) && usize)

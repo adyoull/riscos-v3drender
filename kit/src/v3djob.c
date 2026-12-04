@@ -1824,6 +1824,71 @@ test_quads (unsigned n, unsigned variant)
   check (!bad, what);
 }
 
+/* Test 20 (0.59): the published fences. A frame's out_sync and BOs are
+   in the area before the submit returns; its finish is seen from user
+   mode, with no SWI; a frame the CPU caches is invalidated before
+   done[] says so. */
+static void
+fences_frame (const struct drm_riscos_fences *fe, int cached)
+{
+  const volatile uint8_t *base = (const volatile uint8_t *) (uintptr_t) fe->base;
+  const volatile uint32_t *done = (const volatile uint32_t *) (base + fe->done_offset);
+  const volatile uint32_t *ent = (const volatile uint32_t *) (base + fe->syncobj_offset + sync * 8);
+  struct frame f;
+  bo_flags = cached ? DRM_RISCOS_BO_CPU_CACHED : 0;
+  int r = frame_new (&f, 1920, 1080, 0);
+  bo_flags = 0;
+  if (r)
+    {
+      check (0, "a 1920x1080 frame");
+      return;
+    }
+  fill (&f, 0xDEADBEEF);
+  unsigned cs;
+  if (cached)
+    read_all (&f, &cs);			/* the old contents into the cache */
+  r = frame_submit (&f, cached ? 0xFF102030 : 0xFF405060);
+  uint32_t seq = ent[0], info = ent[1];
+  const volatile uint32_t *be = (const volatile uint32_t *)
+    (base + fe->bo_offset + f.target.handle * fe->bo_stride);
+  check (r == 0 && seq && info == (DRM_RISCOS_FENCE_HAS | 1) && be[1] == seq,
+	 "its out_sync's entry and its target BO's, written by the submit");
+  uint32_t spins = 0;
+  unsigned t0 = now_cs ();
+  while ((int32_t) (done[1] - seq) < 0 && spins < 400000000u)
+    if (!(++spins & 1023))
+      sys_gpu_runs ();
+  char what[120];
+  snprintf (what, sizeof what, "seen done from user mode, no SWI (%u reads, %u cs)",
+	    spins, now_cs () - t0);
+  check ((int32_t) (done[1] - seq) >= 0, what);
+  check (frame_check (&f, cached ? 0xFF102030 : 0xFF405060, 0xDEADBEEF),
+	 cached ? "every pixel right, read through the cache at once (invalidated first)"
+	 : "every pixel right");
+  check (wait_sync (0) == 0, "and SYNCOBJ_WAIT agrees");
+  uint32_t th = f.target.handle;
+  frame_free (&f);
+  const volatile uint32_t *ce = (const volatile uint32_t *) (base + fe->bo_offset + th * fe->bo_stride);
+  check (ce[1] == 0, "a closed BO's entry is zero");
+}
+
+static void
+test_fences (void)
+{
+  struct drm_riscos_fences fe;
+  memset (&fe, 0, sizeof fe);
+  int r = ioctl_ (DRM_IOCTL_RISCOS_FENCES, &fe);
+  char what[140];
+  snprintf (what, sizeof what, "DRM_IOCTL_RISCOS_FENCES: area at &%08X, done at +%u, this file's tables at +%u",
+	    (unsigned) fe.base, fe.done_offset, fe.syncobj_offset);
+  check (r == 0 && fe.base && fe.version == 1 && fe.syncobj_count == 256 && fe.bo_count == 4096
+	 && fe.bo_stride == 32, what);
+  if (r)
+    return;
+  fences_frame (&fe, 0);
+  fences_frame (&fe, 1);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -2046,6 +2111,8 @@ main (int argc, char **argv)
       test_stats ();
       printf ("\n17. Imports the CPU only lets the GPU write and the display read (0.40)\n");
       test_promised ();
+      printf ("\n20. Fences a program reads without a SWI (0.59)\n");
+      test_fences ();
       printf ("\n7. Through RISC3D\n");
       test_risc3d ();
       uint32_t const *st = stats ();

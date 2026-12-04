@@ -30,4 +30,7 @@ const char *sys_risc3d_info (const char **name, unsigned *flags, unsigned *ioctl
 			     const char **drm);
 const char *sys_risc3d_open (int *context, int *file);
 void sys_risc3d_close (int context);	/* *V3DRender, and to a file */
+/* (0.59) while a test spins in user mode: on the Pi nothing (the GPU
+   runs by itself); on the build machine the simulated GPU moves on */
+void sys_gpu_runs (void);
 #endif

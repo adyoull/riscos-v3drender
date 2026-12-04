@@ -188,3 +188,8 @@ sys_status (const char *also_to)
       _kernel_oscli (cmd);
     }
 }
+
+void
+sys_gpu_runs (void)
+{
+}

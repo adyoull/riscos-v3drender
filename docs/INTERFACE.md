@@ -329,6 +329,26 @@ a program has jobs queued or running, it is left to the CPU.
 - **`DRM_RISCOS_RESERVE_KEEP_ONLY` (2, 0.51):** `bytes` only raises what's kept for the program when it frees buffers; nothing is claimed ahead for it, and NOW is ignored.
 - **Without any RESERVE (0.51):** a program's freed pages are kept up to the most its buffers have held, while it has the GPU open (no more than a quarter of the RAM in all).
 
+## DRM_IOCTL_RISCOS_FENCES: fences a program reads without a SWI (0.59)
+
+`_IOC (_IOC_READ | _IOC_WRITE, 'R', 0x06, 40)`, `struct drm_riscos_fences` in `include/drm/drm.h`. Asked for once; the answer gives the area's address and this file's tables:
+
+| field | value |
+|---|---|
+| `base` | the area "V3DRender fences": an ordinary dynamic area, user mode may only read it, any task, any core. Its address doesn't change while V3DRender is loaded. |
+| `done_offset` | 64: `u32 done[8]`, the last job finished on each queue (0 bin, 1 render, 2 TFU, 3 compute, 4 cache clean) |
+| `syncobj_offset`, `syncobj_count` | 256 entries of 8 bytes, by syncobj handle: `u32 seq, u32 info` (info bit 31 `DRM_RISCOS_FENCE_HAS`: has a fence; bits 0–2: its queue) |
+| `bo_offset`, `bo_count`, `bo_stride` | 4,096 entries of 32 bytes, by BO handle: `u32 last[5]`, the last job on each queue to use the BO (0: none) |
+| `version` | 1 |
+
+- **Done:** a syncobj with a fence is done if `seq == 0` or `(int32_t) (done[q] - seq) >= 0`; a BO is idle if each `last[q]` is 0 or done that way. Read the entry, then (after a DMB) `done[]`.
+- **No entry** (no fence, or a handle at or above the counts): ask with the usual request.
+- **When they're written:** a syncobj entry as one 64-bit store (STRD), before the request that changed it returns (SUBMIT_* for its `out_sync`, create, reset, signal, import, destroy). A BO entry as each job that lists it is submitted; zeroed when its handle is closed. `done[]` from the interrupt as jobs finish.
+- **Cache work first:** a job that used a BO the CPU caches and reads (`DRM_RISCOS_BO_CPU_CACHED`, or an import outside the application slot) holds its queue's `done[]` until V3DRender has invalidated it, by address so every core's caches see it, from a callback soon after the interrupt.
+- **The application slot (below &20000000):** memory imported from there is invalidated only in the program's own requests, when it is the task running (0.59: not when another task's context calls, such as MWC's probe). So a program with such an import must keep asking with requests; riscos-mesa checks this when it imports.
+- A closed file's tables are zeroed. An internal file gets -EINVAL; if RISC OS won't give the area (or more of it), -ENOMEM. Through RISC3D on an older V3DRender: -ENOTTY.
+- `*V3DRender requests` shows "Published fences: N files; done[] held for cache work N times, buffers invalidated for every core N".
+
 ## Waits that let other threads run: OS_UpCall 6 (0.52)
 
 With `*V3DRender sleep on` or RISC3D reason 8 key `sleep` = 1 (0.53; off by default), SYNCOBJ_WAIT, WAIT_BO and the sync-file wait (`'R'` SYNC_FILE_WAIT) make `OS_UpCall 6` (UpCall_Sleep) when the work isn't done:

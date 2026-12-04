@@ -50,6 +50,7 @@ extern unsigned pi4_log_next;
 
 /* the hang dump (0.06) */
 void pi4_dump_free (void);
+void pi4_pub_free (void);	/* (0.59) the published fences' area */
 void *pi4_dump (uint32_t *bytes);
 
 #endif

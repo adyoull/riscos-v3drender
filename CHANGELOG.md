@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.59: fences a program reads without a SWI; app-slot cache work only in the program's own context (4 December 2026)
+
+- **Why:**
+  - Strada's GPU fence waits take 150–250 ms. The fence is done almost at once, but the wait is a forwarded SWI from a worker thread (the compositor). It waits for the web task's next turn on core 0.
+  - riscos-mesa proposed that fences be readable in user mode. MWC (0.28's `*MWCProbe`) also asked whether a timeout-0 wait is safe to make while another task is paged in.
+- **`DRM_IOCTL_RISCOS_FENCES` ('R', 0x06):**
+  - A program asks once and gets "V3DRender fences": a dynamic area that user mode may only read, from any task and any core. It holds:
+    - `done[8]`: the last job finished on each queue, written from the interrupt;
+    - each file's 256 syncobj entries (`seq`, `info`: bit 31 has a fence, bits 0–2 the queue). Each is written as one 64-bit store, before the request that changed it returns (SUBMIT_* for its `out_sync`, create, reset, signal, import, destroy);
+    - BO entries for handles below 4,096 (the last job on each of the 5 queues to use the BO). Written as jobs are submitted, zeroed when the handle is closed.
+  - A worker can then decide "done" with no SWI and no turn on core 0.
+  - The area is made at the first request (one page of header) and grows by 132 KB for each file's tables (OS_ChangeDynamicArea), up to about 4.1 MB for 32 files. It's removed when V3DRender is.
+- **Cache work before `done[]` moves on:**
+  - A finished job that used a buffer the CPU caches and reads holds its queue's `done[]`. Such buffers are `DRM_RISCOS_BO_CPU_CACHED`, or imports outside the application slot, of a file that asked for the area.
+  - v3d_service then invalidates them by address, which reaches every core's caches, not the whole-cache operation (that is core 0's only). It is called from a callback the interrupt asks for. Only then does `done[]` move on.
+  - Other programs keep 0.58's cache work in their own requests.
+- **The application slot:**
+  - Memory imported from below &20000000 is now invalidated only in the program's own requests, when it is the task running.
+  - From another task's context (MWC's probe) it is left marked, for the owner's next request. 0.58 would have invalidated the other task's memory at that address instead, and marked the owner's done.
+  - A program with such an import keeps asking with requests; riscos-mesa checks this when it imports.
+- **`*V3DRender requests`:** "Published fences: N files; done[] held for cache work N times, buffers invalidated for every core N". The statistics block gains `pub_held`, `pub_shared_invals`.
+- **Tests:**
+  - Host: the area and tables, the entries as each request changes them, `done[]` at once for plain buffers and held for a cached one until v3d_service, a held queue's newer jobs, a closed handle's entry, the application slot from another task, ENOMEM, a second file, close.
+  - Emulator: the area's name and access (user read-only), the entries after SUBMIT_CL, `done[]` from the interrupt, the status line.
+  - Kit test 20 (V3DJob): a 1080p frame seen done from user mode with no SWI, then a CPU-cached one read straight after.
+  - Totals: host 5,785, emulator 582,496, all passed. check-pic: 461 GOT entries, 458 moved. Module md5 b105dcff2ca7967e59817021cc28ace7 (the build run on the Pi). Kit 61.
+- **Pi** (this module, kit 61's V3DJob in a TaskWindow): all passed. Test 20: the file's tables at +139,264 (file 1); a 1080p frame seen done after about 850,000 reads in user mode (under 1 cs); the CPU-cached frame read right straight after, with `done[]` held once and invalidated by address once. The GPU folder's 0.58 was loaded again afterwards.
+
 ## 0.58: a wait inside another wait's UpCall doesn't block (MWC 0.19 serving) (4 December 2026)
 
 - **Why:** MWC 0.19 serves a program's forwarded SWIs inside V3DRender's marked UpCall 6 (0.56). A served SWI can itself be a GPU wait, from a worker thread on the same file (Strada's compositor, Mesa's GL thread).

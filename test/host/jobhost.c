@@ -45,6 +45,14 @@ uint64_t plat_virt_pa (uintptr_t va)
 unsigned cache_cleans, cache_invals;
 void plat_cache_clean (const void *p, uint32_t n) { (void) p; (void) n; cache_cleans++; }
 void plat_cache_inval (const void *p, uint32_t n) { (void) p; (void) n; cache_invals++; }
+static uint8_t *pub_mem;	/* (0.59) */
+void *plat_pub_area (uint32_t b) { (void) b; if (!pub_mem) pub_mem = calloc (1, V3D_PUB_MAX); return pub_mem; }
+void plat_store64 (volatile void *p, uint32_t lo, uint32_t hi)
+{ ((volatile uint32_t *) p)[0] = lo; ((volatile uint32_t *) p)[1] = hi; }
+void plat_cache_inval_shared (const void *p, uint32_t n) { (void) p; (void) n; cache_invals++; }
+int plat_file_is_caller (struct v3d_dev *v, int f) { (void) v; (void) f; return 1; }
+int plat_task_local (uintptr_t a) { (void) a; return 0; }
+void plat_later (void) { }
 void plat_zero_pages (void *p, uint32_t n) { memset (p, 0, n); }
 void plat_pages_release (struct v3d_dev *v, uint32_t f, uint32_t n) { (void) v; (void) f; (void) n; }
 int plat_area_grow (struct v3d_dev *v, uint32_t s) { (void) v; (void) s; return -1; }
@@ -291,6 +299,8 @@ sys_ioctl (int file, uint32_t request, void *arg, const char **err)
 }
 
 unsigned now_cs (void) { return time_cs; }
+/* (0.59) the GPU moves on; and the callback the interrupt asks for on the Pi */
+void sys_gpu_runs (void) { plat_wait (); if (dev->pub_due) v3d_service (dev); }
 
 const uint32_t *
 sys_stats (void)

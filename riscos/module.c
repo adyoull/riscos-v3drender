@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 58		/* 0.58 */
+#define VERSION 59		/* 0.59 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -385,6 +385,18 @@ show_requests (void)
   write0 ("; waits inside them (MWC serving) ended with EINTR: ");
   write_dec (st->nested_eintr);		/* (0.58) */
   newline ();
+  /* (0.59) */
+  uint32_t pubs = 0;
+  for (int f = 0; f < V3D_MAX_FILES; f++)
+    pubs += dev->files[f].used && dev->files[f].pub_on;
+  write0 ("Published fences: ");
+  write_dec (pubs);
+  write0 (pubs == 1 ? " file; " : " files; ");
+  write0 ("done[] held for cache work ");
+  write_dec (st->pub_held);
+  write0 (" times, buffers invalidated for every core ");
+  write_dec (st->pub_shared_invals);
+  newline ();
 }
 
 /* (0.52) sleeping waits: *V3DRender sleep on|off (off by default:
@@ -434,7 +446,8 @@ plat_wake (void)
 void
 v3d_later (void)
 {
-  if (callback_pending || !dev || !dev->page_work_due)
+  /* (0.59) or done[] waits for cache work */
+  if (callback_pending || !dev || !(dev->page_work_due || dev->pub_due))
     return;
   regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
   if (!swix_regs (OS_AddCallBack, &r))
@@ -466,6 +479,21 @@ this_task (void)
 {
   regs r = {{ 5 }};
   return swix_regs (Wimp_ReadSysInfo, &r) ? 0 : r.r[0];
+}
+
+/* (0.59) from the core: v3d_service again soon (a callback) */
+void
+plat_later (void)
+{
+  v3d_later ();
+}
+
+/* (0.59) the program that opened file f is the one running now: its
+   application slot is the one mapped */
+int
+plat_file_is_caller (struct v3d_dev *v3d, int f)
+{
+  return this_task () == v3d->files[f].owner;
 }
 
 static oserror *
@@ -503,8 +531,8 @@ irq_c (void)
       /* (0.39) the binner took overflow memory: top the pool up from a
 	 callback, not at the next SWI (David Sharp's resets in Doom 3's
 	 level loads, when the program makes no calls for a while) */
-      if (dev->page_work_due)
-	v3d_later ();
+      if (dev->page_work_due || dev->pub_due)
+	v3d_later ();			/* (0.59) pub_due too */
     }
   if (hal_irqclear)
     call_hal (IRQ_DEVICE, hal_irqclear, hal_sb);
@@ -1606,6 +1634,7 @@ mod_final (int fatal)
     }
   pi4_memory_free ();
   pi4_dump_free ();
+  pi4_pub_free ();			/* (0.59) */
   plat_free (dev);
   dev = 0;
   return 0;
@@ -2132,6 +2161,7 @@ mod_command (int index, const char *tail, int argc)
 	      memset (dev->stats.req_wait_ns, 0, sizeof dev->stats.req_wait_ns);
 	      dev->stats.sleeps_asked = dev->stats.sleeps_claimed = 0;
 	      dev->stats.nested_eintr = 0;
+	      dev->stats.pub_held = dev->stats.pub_shared_invals = 0;	/* (0.59) */
 	      plat_irq_restore (st);
 	      requests_zero ();			/* (0.57) */
 	      return 0;

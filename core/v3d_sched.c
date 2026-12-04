@@ -51,10 +51,50 @@ pop (struct v3d_dev *v3d, int q)
   return job;
 }
 
+/* (0.59) done[] in the published area */
+static void
+pub_done (struct v3d_dev *v3d, int q, uint32_t seq)
+{
+  plat_barrier ();			/* what the job's finish means is visible first */
+  ((volatile uint32_t *) (v3d->pub + V3D_PUB_DONE))[q] = seq;
+}
+
+/* (0.59) whether a finished job leaves CPU cache work that a reader of
+   done[] relies on: a BO the CPU caches and reads, in memory every task
+   sees (the application slot's is the file's own requests' work, and
+   programs with such memory don't read done[]), of a file that asked
+   for the area (others keep 0.58's cache work, in their own requests) */
+static int
+needs_shared_caches (struct v3d_dev *v3d, const struct v3d_job *job)
+{
+  for (uint32_t i = 0; i < job->nbos; i++)
+    {
+      const struct v3d_bo *b = &v3d->bos[job->bos[i]];
+      if (v3d_bo_cpu_cached (b) && !b->no_cpu_reads && !b->task_local && b->file >= 0
+	  && v3d->files[b->file].pub_on)	/* (only programs that read done[]) */
+	return 1;
+    }
+  return 0;
+}
+
 static void
 retire (struct v3d_dev *v3d, struct v3d_job *job)
 {
   v3d->completed[job->q] = job->seq;
+  if (v3d->pub)
+    {
+      /* (0.59) published at once, unless cache work must come first
+	 (then v3d_service, soon, from a callback) */
+      if (!v3d->pub_hold[job->q] && needs_shared_caches (v3d, job))
+	{
+	  v3d->pub_hold[job->q] = 1;
+	  v3d->stats.pub_held++;
+	}
+      if (v3d->pub_hold[job->q])
+	v3d->pub_due = 1;
+      else
+	pub_done (v3d, job->q, job->seq);
+    }
   v3d->stats.jobs[job->q]++;
   job->next = v3d->retired;
   v3d->retired = job;
@@ -399,12 +439,42 @@ v3d_service (struct v3d_dev *v3d)
   unsigned s = plat_irq_off ();
   struct v3d_job *done = v3d->retired;
   v3d->retired = 0;
+  /* (0.59) the held queues' finished jobs so far: their BOs are marked
+     stale by release_job below, then invalidated, then published */
+  uint32_t target[V3D_NQ];
+  int due = v3d->pub && v3d->pub_due;
+  if (due)
+    {
+      v3d->pub_due = 0;
+      for (int q = 0; q < V3D_NQ; q++)
+	target[q] = v3d->completed[q];
+    }
   plat_irq_restore (s);
   while (done)
     {
       struct v3d_job *next = done->next;
       release_job (v3d, done);
       done = next;
+    }
+  if (due)
+    {
+      for (int f = 0; f < V3D_MAX_FILES; f++)
+	if (v3d->files[f].used && v3d->files[f].pub_on && v3d->files[f].nstale)
+	  v3d_file_caches (v3d, f, 0);
+      s = plat_irq_off ();
+      for (int q = 0; q < V3D_NQ; q++)
+	if (v3d->pub_hold[q])
+	  {
+	    pub_done (v3d, q, target[q]);
+	    if (v3d->completed[q] == target[q])
+	      v3d->pub_hold[q] = 0;	/* nothing newer: published as they come again */
+	    else
+	      v3d->pub_due = 1;		/* newer ones finished meanwhile: again */
+	  }
+      int again = v3d->pub_due;
+      plat_irq_restore (s);
+      if (again)
+	plat_later ();
     }
 
   /* (0.26) not where RISC OS memory can't be claimed or given back:

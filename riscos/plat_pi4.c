@@ -410,6 +410,76 @@ pi4_dump (uint32_t *bytes)
   return dump_base;
 }
 
+/* (0.59) the published fences: an ordinary dynamic area, user mode may
+   only read it (access 1), made at its full size of address space and
+   grown as files ask (OS_ChangeDynamicArea); removed at the end */
+static int pub_area;
+static uint8_t *pub_base;
+static uint32_t pub_size;
+
+void *
+plat_pub_area (uint32_t bytes)
+{
+  bytes = (bytes + 4095) & ~4095u;
+  if (!pub_area)
+    {
+      regs r = {{ 0, (unsigned) -1, bytes, (unsigned) -1, DA_FLAG_NOT_DRAGGABLE | 1,
+		  V3D_PUB_MAX, 0, 0, (unsigned) "V3DRender fences" }};
+      if (swix_regs (OS_DynamicArea, &r))
+	return 0;
+      pub_area = (int) r.r[1];
+      pub_base = (uint8_t *) r.r[3];
+      pub_size = bytes;
+      return pub_base;
+    }
+  if (bytes > pub_size)
+    {
+      regs r = {{ (unsigned) pub_area, bytes - pub_size }};
+      if (swix_regs (0x2A, &r))		/* OS_ChangeDynamicArea */
+	return 0;
+      pub_size = bytes;
+    }
+  return pub_base;
+}
+
+void
+pi4_pub_free (void)
+{
+  if (!pub_area)
+    return;
+  regs r = {{ 1, (unsigned) pub_area }};
+  swix_regs (OS_DynamicArea, &r);
+  pub_area = 0;
+  pub_base = 0;
+  pub_size = 0;
+}
+
+/* one STRD: single-copy atomic for an aligned doubleword on the A72
+   (LPAE), so a reader on any core sees both words or neither */
+void
+plat_store64 (volatile void *p, uint32_t lo, uint32_t hi)
+{
+  __asm__ volatile ("mov r2, %1\n\tmov r3, %2\n\tstrd r2, r3, [%0]"
+		    :: "r" (p), "r" (lo), "r" (hi) : "r2", "r3", "memory");
+}
+
+void cache_inval_range (const void *start, const void *end);
+
+/* by address to the point of coherency, which reaches every core's
+   caches (the whole-cache operation is this core's only) */
+void
+plat_cache_inval_shared (const void *p, uint32_t bytes)
+{
+  cache_inval_range (p, (const char *) p + bytes);
+}
+
+/* MWC's rule: below 512 MB is a task's own (a worker's TTBR0 covers it) */
+int
+plat_task_local (uintptr_t address)
+{
+  return address < 0x20000000u;
+}
+
 oserror *
 pmp_create (struct pmp *a, const char *name, uint32_t pages)
 {

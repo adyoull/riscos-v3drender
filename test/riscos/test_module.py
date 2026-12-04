@@ -397,6 +397,13 @@ class Pi4(Machine):
             return
         if base == 0x66:                          # OS_DynamicArea
             return self.dynamic_area(number, r, out)
+        if base == 0x2A:                          # (0.59) OS_ChangeDynamicArea: an ordinary area grows
+            a = self.areas[r[0]]
+            check(a["size"] + r[1] <= a["max"], "(0.59) an area grows within its maximum")
+            a["size"] += r[1]
+            self.da_changes = getattr(self, "da_changes", 0) + 1
+            out(1, r[1])
+            return
         if base == 0x42:                          # OS_ReadMonotonicTime
             self.time += 1
             out(0, self.time)
@@ -499,7 +506,7 @@ class Pi4(Machine):
             size = (r[5] + 0xFFFFF) & ~0xFFFFF
             self.uc.mem_map(self.area_next, size)
             self.areas[n] = dict(base=self.area_next, pages=0, claimed={}, mapped={},
-                                 name=self.cstr(r[8]), size=r[2])
+                                 name=self.cstr(r[8]), size=r[2], flags=r[4], max=size)
             out(1, n)
             out(3, self.area_next)
             self.area_next += size
@@ -619,7 +626,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 58 and out[8] != 0, "version 0.58, statistics in r8")
+    check(out[0] == 59 and out[8] != 0, "version 0.59, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -956,11 +963,13 @@ def main():
     mod.command("V3DRender", "", 0)
     check("Sleeping waits:        on; " in m.output and " asked, 1 taken" in m.output,
           "(0.52) *V3DRender shows the sleeping waits")
+
     m.output = ""
     mod.command("V3DRender", "requests", 1)
     o = m.output.replace("\r", "")
     check("SYNCOBJ_WAIT  " in o and "SUBMIT_CL     " in o and "GPU waits that made OS_UpCall 6: " in o
-          and "GPU busy (any engine): " in o and "; bin " in o and "ended with EINTR: 0" in o,
+          and "GPU busy (any engine): " in o and "; bin " in o and "ended with EINTR: 0" in o
+          and "Published fences: 0 files;" in o,
           "(0.56) *V3DRender requests lists them by kind (%r)" % o[:300])
     mod.command("V3DRender", "requests zero", 2)
     m.output = ""
@@ -1126,6 +1135,42 @@ def main():
     check(m.word(stats_addr + 4 * 1) == 5 and m.word(stats_addr + 4 * 5) == 10,
           "the statistics block: 5 render jobs, 10 interrupts")
     print("  " + m.output.replace("\n", "\n  ").rstrip())
+
+    # (0.59) DRM_IOCTL_RISCOS_FENCES: the published fences
+    ret, b = ioctl(R["IOCTL_FENCES"], struct.pack("<Q8I", 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    fbase, done_off, sync_off, sync_n, bo_off, bo_n, stride, ver, _ = struct.unpack("<Q8I", b)
+    check(ret == 0 and fbase and ver == 1 and done_off == 64 and sync_n == 256 and bo_n == 4096
+          and stride == 32 and bo_off == sync_off + 2048,
+          "(0.59) FENCES gives the area and this file's tables (%d %r)" % (ret, (fbase, done_off, sync_off, bo_off)))
+    fa = [a for a in m.areas.values() if a.get("base") == fbase]
+    check(len(fa) == 1 and fa[0]["name"] == "V3DRender fences" and fa[0]["flags"] & 0xF == 1
+          and fa[0]["size"] >= sync_off + 2048 + 4096 * 32,
+          "(0.59) an ordinary area, read-only to user mode, big enough for this file (%r)"
+          % [(a.get("name"), a.get("flags"), a.get("size")) for a in fa])
+    check(m.word(fbase) == 1, "(0.59) the header's version")
+    ret, b = ioctl(R["IOCTL_CREATE_BO"], struct.pack("<IIII", 4096, 0, 0, 0))
+    handle = struct.unpack("<IIII", b)[2]
+    m.uc.mem_write(hlist, struct.pack("<I", handle))
+    cl = struct.pack("<9I4xQ4IQ", 0x1000, 0x1040, 0x2000, 0x2040, 0, 0, sync,
+                     0x3000, 0x8000, hlist, 1, 0, 0, 0, 0)
+    ret, _ = ioctl(R["IOCTL_SUBMIT_CL"], cl)
+    fseq, finfo = struct.unpack("<II", bytes(m.uc.mem_read(fbase + sync_off + sync * 8, 8)))
+    check(ret == 0 and fseq and finfo == 0x80000001,
+          "(0.59) the out_sync's entry, written before SUBMIT_CL returns (%d, %d, &%X)" % (ret, fseq, finfo))
+    check(m.word(fbase + bo_off + handle * 32 + 4) == fseq and m.word(fbase + bo_off + handle * 32) == 0,
+          "(0.59) the BO's entry: its last render job (a submit's BOs go on its last job, as Linux)")
+    check(m.word(fbase + 64 + 4) != fseq, "(0.59) render not done yet")
+    d0 = m.word(fbase + 64)
+    m.finish(R["INT_FLDONE"])
+    check(m.word(fbase + 64) == d0 + 1 and m.word(fbase + 64 + 4) != fseq,
+          "(0.59) bin done: done[0] moved on from the interrupt, render's not")
+    m.finish(R["INT_FRDONE"])
+    check(m.word(fbase + 64 + 4) == fseq, "(0.59) render done: done[1]")
+    check(wait(0) == 0, "(0.59) and the wait agrees")
+    m.output = ""
+    mod.command("V3DRender", "requests", 1)
+    check("Published fences: 1 file; done[] held for cache work 0 times" in m.output,
+          "(0.59) *V3DRender requests: published fences (%r)" % m.output[-300:])
 
     check(getattr(m, "domain_sets", None) == [1], "the firmware's V3D domain turned on at load (0.08)")
     m.output = ""
@@ -2416,7 +2461,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.58: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.59: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

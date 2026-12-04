@@ -220,6 +220,45 @@ struct drm_riscos_reserve
 #define DRM_IOCTL_RISCOS_RESERVE \
   _IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_BASE, 0x05, sizeof (struct drm_riscos_reserve))
 
+/* (0.59) DRM_IOCTL_RISCOS_FENCES: publishes the file's fences in memory
+   every task can read (a dynamic area, read-only to user mode), so a
+   program (or a thread on another core) can see whether a job is done
+   without a SWI. Made once; the area's address doesn't change while
+   V3DRender is loaded.
+   - done (u32 [8] at base + done_offset): the last job finished on each
+     queue (0 bin, 1 render, 2 TFU, 3 compute, 4 cache clean), moved on
+     only once V3DRender's cache work for memory outside the application
+     slot is done.
+   - syncobj entries (base + syncobj_offset, syncobj_count of them, 8
+     bytes, by handle): u32 seq, u32 info. info bit 31: has a fence; bits
+     0-2: its queue. Each is written as one 64-bit store, before the
+     request that changed it returns (SUBMIT_* for out_sync). Done if
+     seq == 0 or (int32_t) (done[q] - seq) >= 0. No fence: ask (a
+     SYNCOBJ_WAIT).
+   - BO entries (base + bo_offset, bo_count of them, bo_stride bytes, by
+     handle): u32 last[5], the last job on each queue to use the BO (0:
+     none). Idle if every queue's is 0 or done. Zeroed when the handle
+     is closed.
+   Handles at or above the counts have no entry: ask. Read the entry,
+   then (after a DMB) done[]. A file with memory imported from its
+   application slot must still ask (the CPU cache work for that memory
+   is done in the program's own requests). */
+struct drm_riscos_fences
+{
+  __u64 base;
+  __u32 done_offset;
+  __u32 syncobj_offset;
+  __u32 syncobj_count;
+  __u32 bo_offset;
+  __u32 bo_count;
+  __u32 bo_stride;
+  __u32 version;			/* 1 */
+  __u32 pad;
+};
+#define DRM_RISCOS_FENCE_HAS 0x80000000u
+#define DRM_IOCTL_RISCOS_FENCES \
+  _IOC (_IOC_READ | _IOC_WRITE, DRM_RISCOS_BASE, 0x06, sizeof (struct drm_riscos_fences))
+
 /* V3DRender's clock for absolute timeouts (drm_syncobj_wait): nanoseconds
    since the machine started, counted as OS_ReadMonotonicTime * 10,000,000.
    INT64_MAX waits for ever. */

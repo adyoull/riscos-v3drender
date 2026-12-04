@@ -130,6 +130,34 @@ uint64_t plat_virt_pa (uintptr_t va) { return va ? 0x400000000ull + (va & ~4095u
 void plat_zero_pages (void *p, uint32_t n) { memset (p, 0, n); }
 void plat_cache_clean (const void *p, uint32_t n) { (void) p; (void) n; cache_cleans++; }
 void plat_cache_inval (const void *p, uint32_t n) { (void) p; (void) n; cache_invals++; }
+/* (0.59) published fences */
+static unsigned shared_invals, laters, store64s;
+static int caller_is_owner = 1;
+static uint8_t *pub_mem;
+static uint32_t pub_got;
+static int pub_refuse;
+void *
+plat_pub_area (uint32_t bytes)
+{
+  if (pub_refuse)
+    return 0;
+  if (!pub_mem)
+    pub_mem = calloc (1, V3D_PUB_MAX);
+  if (bytes > pub_got)
+    pub_got = bytes;
+  return pub_mem;
+}
+void
+plat_store64 (volatile void *p, uint32_t lo, uint32_t hi)
+{
+  store64s++;
+  ((volatile uint32_t *) p)[0] = lo;
+  ((volatile uint32_t *) p)[1] = hi;
+}
+void plat_cache_inval_shared (const void *p, uint32_t n) { (void) p; (void) n; shared_invals++; }
+int plat_file_is_caller (struct v3d_dev *v, int f) { (void) v; (void) f; return caller_is_owner; }
+int plat_task_local (uintptr_t a) { return a < 0x20000000u; }
+void plat_later (void) { laters++; }
 
 int
 plat_pages_claim (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cached)
@@ -3344,6 +3372,127 @@ test_038_scale (void)
   teardown ();
 }
 
+/* (0.59) published fences: DRM_IOCTL_RISCOS_FENCES, the entries, done[]
+   held for cache work, the application slot's memory only from its own
+   program */
+static void
+test_059_fences (void)
+{
+  setup (42);
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  int f = v3d_open (dev, 1);
+  uint32_t out = syncobj (f, 0);
+  uint32_t plain = bo_new (f, 4096, 0);
+  struct drm_v3d_create_bo cc = { .size = 4096, .flags = DRM_RISCOS_BO_CPU_CACHED };
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_CREATE_BO, &cc) == 0);
+  uint32_t cached = cc.handle;
+  CHECK (dev->pub == 0);
+  /* asked for: the area, this file's tables filled in */
+  struct drm_riscos_fences fe = { 0 };
+  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_FENCES, &fe) == 0);
+  CHECK (fe.base && fe.version == 1 && fe.done_offset == V3D_PUB_DONE);
+  CHECK (fe.syncobj_count == V3D_MAX_SYNCOBJS && fe.bo_count == V3D_PUB_BOS && fe.bo_stride == 32);
+  CHECK (fe.syncobj_offset == V3D_PUB_FILE0 + (uint32_t) f * V3D_PUB_FILE_BYTES);
+  CHECK (fe.bo_offset == fe.syncobj_offset + V3D_MAX_SYNCOBJS * 8);
+  uint8_t *base = (uint8_t *) (uintptr_t) fe.base;
+  CHECK (((uint32_t *) base)[0] == 1);
+  volatile uint32_t *done = (volatile uint32_t *) (base + fe.done_offset);
+  volatile uint32_t *sync = (volatile uint32_t *) (base + fe.syncobj_offset);
+  volatile uint32_t *bos = (volatile uint32_t *) (base + fe.bo_offset);
+  for (int q = 0; q < V3D_NQ; q++)
+    CHECK (!dev->pub_hold[q]);
+  CHECK (sync[out * 2] == 0 && sync[out * 2 + 1] == 0);	/* no fence yet */
+  /* a job: its out_sync and BO published before the submit returns */
+  struct drm_v3d_submit_cl s = { .rcl_start = 5, .rcl_end = 6, .out_sync = out,
+				 .bo_handles = (uintptr_t) &plain, .bo_handle_count = 1 };
+  unsigned st0 = store64s;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0 && store64s > st0);
+  uint32_t seq = sync[out * 2];
+  CHECK (seq && sync[out * 2 + 1] == (DRM_RISCOS_FENCE_HAS | V3D_RENDER));
+  CHECK (bos[plain * 8 + V3D_RENDER] == seq && bos[plain * 8 + V3D_BIN] == 0);
+  CHECK ((int32_t) (done[V3D_RENDER] - seq) < 0);		/* busy */
+  /* it finishes: no cache work, done[] at once (from the interrupt) */
+  sim_finish (V3D_RENDER);
+  CHECK (done[V3D_RENDER] == seq);
+  /* a CPU-cached BO: done[] waits for v3d_service's invalidate */
+  s.bo_handles = (uintptr_t) &cached;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  uint32_t seq2 = sync[out * 2];
+  CHECK (seq2 == seq + 1 && bos[cached * 8 + V3D_RENDER] == seq2);
+  unsigned sh0 = shared_invals, l0 = laters;
+  sim_finish (V3D_RENDER);
+  CHECK (done[V3D_RENDER] == seq && dev->pub_hold[V3D_RENDER] && dev->pub_due);
+  CHECK (dev->stats.pub_held == 1);
+  v3d_service (dev);
+  CHECK (done[V3D_RENDER] == seq2 && !dev->pub_hold[V3D_RENDER] && !dev->pub_due);
+  CHECK (shared_invals == sh0 + 1 && laters == l0);
+  CHECK (!dev->bos[dev->files[f].handles[cached]].stale);
+  /* a job that finishes while the cache work is held runs again */
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  sim_finish (V3D_RENDER);
+  s.bo_handles = (uintptr_t) &plain;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);	/* (its service publishes the held one) */
+  uint32_t seq4 = sync[out * 2];
+  CHECK (done[V3D_RENDER] == seq4 - 1 && !dev->pub_hold[V3D_RENDER]);
+  sim_finish (V3D_RENDER);
+  CHECK (done[V3D_RENDER] == seq4);
+  /* signalled, reset, destroyed */
+  uint32_t sig = syncobj (f, 1);
+  CHECK (sync[sig * 2] == 0 && sync[sig * 2 + 1] == DRM_RISCOS_FENCE_HAS);
+  struct drm_syncobj_array ra = { .handles = (uintptr_t) &sig, .count_handles = 1 };
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_RESET, &ra) == 0 && sync[sig * 2 + 1] == 0);
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_SIGNAL, &ra) == 0 && sync[sig * 2 + 1] == DRM_RISCOS_FENCE_HAS);
+  struct drm_syncobj_destroy sd = { .handle = sig };
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_DESTROY, &sd) == 0 && sync[sig * 2 + 1] == 0);
+  /* a closed BO handle: its entry zero */
+  struct drm_gem_close gc = { .handle = plain };
+  CHECK (ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &gc) == 0);
+  for (int i = 0; i < 8; i++)
+    CHECK (bos[plain * 8 + i] == 0);
+  /* a new BO in that handle: its own (empty) history */
+  uint32_t again = bo_new (f, 4096, 0);
+  CHECK (again == plain && bos[again * 8 + V3D_RENDER] == 0);
+  /* (0.59) memory imported from the application slot: published at once
+     (programs with it ask anyway); invalidated only from its own
+     program's context */
+  static uint8_t mem[2 * 4096] __attribute__ ((aligned (4096)));
+  struct drm_riscos_import_memory im = { .address = (uintptr_t) mem, .size = 4096 };
+  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im) == 0);
+  int ibo = dev->files[f].handles[im.handle];
+  dev->bos[ibo].task_local = 1;
+  s.bo_handles = (uintptr_t) &im.handle;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  uint32_t seq5 = sync[out * 2];
+  sim_finish (V3D_RENDER);
+  CHECK (done[V3D_RENDER] == seq5 && !dev->pub_hold[V3D_RENDER]);
+  v3d_service (dev);
+  CHECK (dev->bos[ibo].stale && dev->files[f].nstale == 1);	/* not from the service */
+  caller_is_owner = 0;				/* a probe from another task */
+  unsigned in0 = cache_invals;
+  struct drm_v3d_get_param gp = { .param = DRM_V3D_PARAM_SUPPORTS_TFU };
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0);
+  CHECK (cache_invals == in0 && dev->bos[ibo].stale && dev->files[f].nstale == 1);
+  caller_is_owner = 1;				/* its own program */
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0);
+  CHECK (cache_invals == in0 + 1 && !dev->bos[ibo].stale && dev->files[f].nstale == 0);
+  /* a second file: more area; refused, ENOMEM (it asks with SWIs) */
+  int f2 = v3d_open (dev, 2);
+  pub_refuse = 1;
+  struct drm_riscos_fences fe2 = { 0 };
+  CHECK (ioctl_ (f2, DRM_IOCTL_RISCOS_FENCES, &fe2) == -V3D_ENOMEM && !dev->files[f2].pub_on);
+  pub_refuse = 0;
+  CHECK (ioctl_ (f2, DRM_IOCTL_RISCOS_FENCES, &fe2) == 0 && fe2.base == fe.base);
+  CHECK (fe2.syncobj_offset == fe.syncobj_offset + V3D_PUB_FILE_BYTES);
+  /* closed: the file's entries zero */
+  v3d_close (dev, f);
+  CHECK (sync[out * 2] == 0 && sync[out * 2 + 1] == 0);
+  v3d_close (dev, f2);
+  teardown ();
+  free (pub_mem);
+  pub_mem = 0;
+  pub_got = 0;
+}
+
 int
 main (void)
 {
@@ -3363,6 +3512,7 @@ main (void)
   test_049_reserve_ioctl ();
   test_051_peak_keep ();
   test_052_sleep ();
+  test_059_fences ();
   test_030_tables ();
   test_031_present ();
   test_038_scale ();

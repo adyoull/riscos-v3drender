@@ -71,6 +71,17 @@ enum { V3D_REQ_SUBMIT_CL, V3D_REQ_WAIT_BO, V3D_REQ_CREATE_BO, V3D_REQ_MMAP_BO,
 #define V3D_MAX_HANDLES 65536		/* per file (handles 1..65535) */
 #define V3D_FIRST_HANDLES 1024
 #define V3D_MAX_SYNCOBJS 256		/* per file */
+/* (0.59) the published fences' area (DRM_IOCTL_RISCOS_FENCES): a page of
+   header (done[] at 64), then each file's syncobj entries (8 bytes) and
+   BO entries (32 bytes, for handles below V3D_PUB_BOS) */
+#define V3D_PUB_VERSION 1
+#define V3D_PUB_DONE 64
+#define V3D_PUB_FILE0 4096
+#define V3D_PUB_BOS 4096
+#define V3D_PUB_BO_STRIDE 32
+#define V3D_PUB_SYNC_BYTES (V3D_MAX_SYNCOBJS * 8)
+#define V3D_PUB_FILE_BYTES ((V3D_PUB_SYNC_BYTES + V3D_PUB_BOS * V3D_PUB_BO_STRIDE + 4095) & ~4095)
+#define V3D_PUB_MAX (V3D_PUB_FILE0 + V3D_MAX_FILES * V3D_PUB_FILE_BYTES)
 #define V3D_MAX_BOS 65536		/* BOs 1..65535 */
 #define V3D_FIRST_BOS 1024
 #define V3D_MAX_JOBS 256
@@ -125,6 +136,8 @@ struct v3d_bo
   uint8_t nocache;			/* (0.13) imported memory the CPU doesn't cache */
   uint8_t no_cpu_writes, no_cpu_reads;	/* (0.40) promised at the import */
   int16_t file;				/* the file that made it (-1: V3DRender's) */
+  uint16_t handle;			/* (0.59) its handle in that file (0: none) */
+  uint8_t task_local;			/* (0.59) imported from the application slot */
   uintptr_t cpu;			/* imported: the program's address */
   uint64_t *pa;				/* imported: each page's physical address */
 };
@@ -146,6 +159,7 @@ struct v3d_file
   uint32_t reserve;			/* (0.49) DRM_IOCTL_RISCOS_RESERVE, in pages */
   uint32_t peak;			/* (0.51) the most pages its BOs have held */
   int keep_only;			/* (0.51) DRM_RISCOS_RESERVE_KEEP_ONLY */
+  int pub_on;				/* (0.59) its fences are published */
 };
 
 /* (V3DRender_Info r8 points at this: its layout is part of the
@@ -210,6 +224,7 @@ struct v3d_stats
   /* (0.58) waits made inside another wait's UpCall 6 (a forwarded SWI
      MWC served there) that weren't done: ended with EINTR at once */
   uint32_t nested_eintr, pad5;
+  uint32_t pub_held, pub_shared_invals;	/* (0.59) */
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -288,6 +303,14 @@ struct v3d_dev
      stay pooled, the binner's memory isn't topped up, and page_work_due
      asks the platform to call v3d_service again from somewhere safe. */
   int no_page_ops, page_work_due;
+  /* (0.59) published fences (DRM_IOCTL_RISCOS_FENCES): the area (0
+     until a program asks), its size so far; a queue whose finished
+     jobs left cache work is held (done[] not moved on) until v3d_service
+     has done it (pub_due) */
+  uint8_t *pub;
+  uint32_t pub_bytes;
+  uint8_t pub_hold[V3D_NQ];
+  volatile int pub_due;
   volatile int oom_waiting;		/* (0.39) the binner waits for overflow memory */
   uint16_t overflow_pool[V3D_OVERFLOW_POOL];
   volatile uint32_t noverflow_pool;
@@ -549,7 +572,13 @@ uint32_t v3d_2d_rgba (uint32_t pixel, uint32_t bytes_pp);	/* the clear colour */
 uint64_t v3d_bo_page_pa (struct v3d_dev *v3d, int bo, uint32_t i);
 int v3d_bo_at (struct v3d_dev *v3d, uint32_t gpu);	/* the BO holding a GPU address, or 0 */
 void v3d_bo_cpu_clean (struct v3d_dev *v3d, int bo);	/* before a job (0.11) */
-void v3d_file_caches (struct v3d_dev *v3d, int f);	/* invalidates its stale BOs */
+/* invalidates its stale BOs: (0.59) caller 1 from the file's own
+   request (memory in the application slot too, if the program calling
+   is the file's), 0 from anywhere (only memory every task sees, by
+   address for every core) */
+void v3d_file_caches (struct v3d_dev *v3d, int f, int caller);
+void v3d_pub_sync (struct v3d_dev *v3d, int f, uint32_t h);	/* (0.59) */
+void v3d_pub_bo (struct v3d_dev *v3d, int bo);
 int v3d_page_used (struct v3d_dev *v3d, uint32_t page);
 /* (0.11/0.13) the CPU's caches need looking after for this BO */
 static inline int v3d_bo_cpu_cached (const struct v3d_bo *b)
