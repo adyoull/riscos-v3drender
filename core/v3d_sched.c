@@ -159,7 +159,17 @@ v3d_job_done (struct v3d_dev *v3d, int q, int failed)
   v3d->active[q] = 0;
   job->failed = (uint8_t) failed;
   /* (0.13) its time on the GPU, as Linux's v3d_job_update_stats */
-  uint64_t ns = plat_time_ns () - job->start_ns;
+  uint64_t now = plat_time_ns ();
+  uint64_t ns = now - job->start_ns;
+  /* (0.57) the last engine going idle ends a busy stretch */
+  int others = 0;
+  for (int i = 0; i < V3D_HW_QUEUES; i++)
+    others |= v3d->active[i] != 0;
+  if (!others && v3d->busy_since)
+    {
+      v3d->stats.gpu_busy_ns += now - v3d->busy_since;
+      v3d->busy_since = 0;
+    }
   v3d->stats.busy_ns[q] += ns;
   if (job->file >= 0 && job->file < V3D_MAX_FILES && v3d->files[job->file].used)
     {
@@ -194,10 +204,12 @@ v3d_pump (struct v3d_dev *v3d)
 		progress = 1;
 		continue;
 	      }
-	    v3d->active[q] = job;
 	    job->started = 1;
 	    job->start_cs = 0;		/* v3d_service sets it */
 	    job->start_ns = plat_time_ns ();
+	    if (!v3d->busy_since)	/* (0.57) the GPU goes from idle to busy */
+	      v3d->busy_since = job->start_ns ? job->start_ns : 1;
+	    v3d->active[q] = job;
 	    plat_barrier ();
 	    v3d_run_job (v3d, job);
 	    progress = 1;

@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 56		/* 0.56 */
+#define VERSION 57		/* 0.57 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -309,11 +309,58 @@ write_ms (uint64_t ns)
   write_dec ((unsigned) (t - div64 (t, 10) * 10));
 }
 
+/* (0.57) the GPU's busy time since load or `requests zero` */
+static uint64_t req_zero_ns, req_zero_busy[V3D_NQ], req_zero_gpu;
+
+static void
+requests_zero (void)
+{
+  req_zero_ns = plat_time_ns ();
+  for (int q = 0; q < V3D_NQ; q++)
+    req_zero_busy[q] = dev->stats.busy_ns[q];
+  req_zero_gpu = dev->stats.gpu_busy_ns;
+}
+
+static void
+write_pct (uint64_t part, uint64_t whole)
+{
+  if (whole < 1000000)
+    whole = 1000000;
+  write_dec ((unsigned) div64 (div64 (part, 1000) * 100, (uint32_t) div64 (whole, 1000)));
+  write0 ("%");
+}
+
 /* (0.56) *V3DRender requests [zero]: programs' requests by kind */
 static void
 show_requests (void)
 {
   struct v3d_stats *st = &dev->stats;
+  /* (0.57) how busy the GPU was over the same time */
+  {
+    uint64_t now = plat_time_ns ();
+    unsigned irq = plat_irq_off ();
+    uint64_t gpu = st->gpu_busy_ns + (dev->busy_since ? now - dev->busy_since : 0);
+    plat_irq_restore (irq);
+    uint64_t span = now - req_zero_ns;
+    write0 ("GPU busy (any engine): ");
+    write_ms (gpu - req_zero_gpu);
+    write0 (" ms of ");
+    write_ms (span);
+    write0 (" ms, ");
+    write_pct (gpu - req_zero_gpu, span);
+    write0 ("; bin ");
+    write_ms (st->busy_ns[V3D_BIN] - req_zero_busy[V3D_BIN]);
+    write0 (", render ");
+    write_ms (st->busy_ns[V3D_RENDER] - req_zero_busy[V3D_RENDER]);
+    write0 (" (");
+    write_pct (st->busy_ns[V3D_RENDER] - req_zero_busy[V3D_RENDER], span);
+    write0 ("), TFU ");
+    write_ms (st->busy_ns[V3D_TFU] - req_zero_busy[V3D_TFU]);
+    write0 (", compute ");
+    write_ms (st->busy_ns[V3D_CSD] - req_zero_busy[V3D_CSD]);
+    write0 (" ms");
+    newline ();
+  }
   write0 ("Requests from programs since load (or zero): calls, ms in V3DRender, of which waiting for the GPU, us each");
   newline ();
   for (int k = 0; k < V3D_REQS; k++)
@@ -1881,6 +1928,7 @@ gpu_up (void)
     }
   inited = 1;
   dev->sleep_on = sleep_wanted;		/* (0.52) */
+  requests_zero ();			/* (0.57) the GPU's busy time from here */
   apply_settings ();			/* (0.51) again: v3d_init takes 0 as "its default" */
   if (!ticker_on)
     {
@@ -2082,6 +2130,7 @@ mod_command (int index, const char *tail, int argc)
 	      memset (dev->stats.req_wait_ns, 0, sizeof dev->stats.req_wait_ns);
 	      dev->stats.sleeps_asked = dev->stats.sleeps_claimed = 0;
 	      plat_irq_restore (st);
+	      requests_zero ();			/* (0.57) */
 	      return 0;
 	    }
 	  show_requests ();

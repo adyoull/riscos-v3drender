@@ -204,6 +204,9 @@ struct v3d_stats
      it (MWC 0.19 at the UpCall). */
   uint32_t req_calls[V3D_REQS];
   uint64_t req_ns[V3D_REQS], req_wait_ns[V3D_REQS];
+  /* (0.57) time any of the GPU's engines (bin, render, TFU, compute) had
+     a job: the union, not the sum of the queues' busy_ns */
+  uint64_t gpu_busy_ns;
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -301,6 +304,7 @@ struct v3d_dev
      passes, or the file closes. */
   int sleep_on;				/* *V3DRender sleep on|off (off by default) */
   uint64_t wait_ns;			/* (0.56) time in the wait loop, all waits */
+  uint64_t busy_since;			/* (0.57) when the GPU last went from idle to busy */
   int sleepers;				/* words marked, all files */
   uint32_t sleep_mask[V3D_MAX_FILES];	/* marked words, a bit each */
   uint8_t sleep_next[V3D_MAX_FILES];

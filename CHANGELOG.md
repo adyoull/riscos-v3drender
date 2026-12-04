@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.57: how busy the GPU was, in `*V3DRender requests` (3 December 2026)
+
+- **Why:** 0 A.D. and riscos-mesa (28test9/10) found the GPU itself may now be the limit in 0 A.D.'s fight. They asked for its busy time over a stretch, to see how near 100% it is.
+- **0.57:**
+  - `*V3DRender requests` starts with "GPU busy (any engine): X ms of Y ms, Z%". This is the time any engine had a job (the union, so bin and render overlapping count once).
+  - It then gives bin, render (with its own %), TFU and compute.
+  - All since load or `*V3DRender requests zero`.
+  - The time runs from a job's start to its done interrupt, on the ARM's counter.
+  - The statistics block gains `gpu_busy_ns` at its end.
+- **Tests:**
+  - Host: the busy union is above 0 and no more than the queues' sum.
+  - Emulator: the line is there.
+  - Totals: host 5,716, emulator 581,917, all passed. check-pic: 454 GOT entries, 451 moved. Module md5 dae3e9497f76122dce727f7e12fd37ba (the build run on the Pi). Kit 59.
+- **Pi** (this module, kit 53's V3DJob in a TaskWindow): "GPU busy (any engine): 382.3 ms of 2232.8 ms, 17%; bin 20.0, render 361.4 (16%), TFU 0.1, compute 0.6 ms". All passed. The GPU folder's 0.56 was loaded again afterwards.
+
 ## 0.56: request counters; every program wait makes a marked UpCall 6 (3 December 2026)
 
 - **Why:** 0 A.D. (MWC 0.18, riscos-mesa 28test8, GL thread on a worker) found core 0 in V3DRender's wait loop (`plat_wait` after its WFI, +&C278 in 0.55) for 13–20 ms a frame. MWC can't serve the GL thread's forwarded SWIs there.

@@ -1,3 +1,8 @@
+V3DRender 0.57: kit 59
+======================
+Same tests as kit 58; Check, Scale and BOFrag load 0.57.
+*V3DRender requests now starts with how busy the GPU was.
+
 V3DRender 0.56: kit 58
 ======================
 Same tests as kit 57; Check, Scale and BOFrag load 0.56.

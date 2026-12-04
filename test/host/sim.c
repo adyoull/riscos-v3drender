@@ -1745,6 +1745,14 @@ test_052_sleep (void)
   CHECK (dev->stats.req_wait_ns[V3D_REQ_SYNCOBJ_WAIT] > 0
 	 && dev->stats.req_wait_ns[V3D_REQ_SYNCOBJ_WAIT] <= dev->stats.req_ns[V3D_REQ_SYNCOBJ_WAIT]);
   CHECK (dev->stats.req_wait_ns[V3D_REQ_SUBMIT_CL] == 0 && dev->stats.req_calls[V3D_REQ_OTHER] == 0);
+  /* (0.57) the GPU's busy time: the union of the engines', no more than
+     their sum, and closed when the GPU is idle */
+  {
+    uint64_t sum = 0;
+    for (int q = 0; q < V3D_HW_QUEUES; q++)
+      sum += dev->stats.busy_ns[q];
+    CHECK (dev->stats.gpu_busy_ns > 0 && dev->stats.gpu_busy_ns <= sum);
+  }
   sleep_mode = 0;
   dev->sleep_on = 0;
   teardown ();
