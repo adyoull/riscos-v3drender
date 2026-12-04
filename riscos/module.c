@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 57		/* 0.57 */
+#define VERSION 58		/* 0.58 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -382,6 +382,8 @@ show_requests (void)
   write_dec (st->sleeps_asked);
   write0 (", claimed ");
   write_dec (st->sleeps_claimed);
+  write0 ("; waits inside them (MWC serving) ended with EINTR: ");
+  write_dec (st->nested_eintr);		/* (0.58) */
   newline ();
 }
 
@@ -2129,6 +2131,7 @@ mod_command (int index, const char *tail, int argc)
 	      memset (dev->stats.req_ns, 0, sizeof dev->stats.req_ns);
 	      memset (dev->stats.req_wait_ns, 0, sizeof dev->stats.req_wait_ns);
 	      dev->stats.sleeps_asked = dev->stats.sleeps_claimed = 0;
+	      dev->stats.nested_eintr = 0;
 	      plat_irq_restore (st);
 	      requests_zero ();			/* (0.57) */
 	      return 0;

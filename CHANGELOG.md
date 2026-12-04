@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.58: a wait inside another wait's UpCall doesn't block (MWC 0.19 serving) (4 December 2026)
+
+- **Why:** MWC 0.19 serves a program's forwarded SWIs inside V3DRender's marked UpCall 6 (0.56). A served SWI can itself be a GPU wait, from a worker thread on the same file (Strada's compositor, Mesa's GL thread).
+  - That inner wait blocked in V3DRender's WFI, and the outer wait couldn't return until it did. The inner wait's GPU work may depend on what the outer thread does next, so it sat until its timeout.
+  - Strada 0.0.0.131 on MWC 0.19 saw fence waits of 150–230 ms each (0.5 ms before), core 0 in V3DRender +&CCD0 (0.57's `plat_wait`, after its WFI), and "V3DRender GPU waits 14990, SWIs served inside them 25764".
+- **0.58:** a wait made while a wait of the same file is inside its UpCall 6 ends at once with EINTR if its work isn't done. No UpCall and no WFI. libdrm (riscos-mesa 20.3.5-27 and later) asks again from user mode once the outer wait has returned.
+  - Another file's waits aren't affected: a TaskWindow running another task inside the UpCall has another file.
+  - `*V3DRender requests` counts them: "waits inside them (MWC serving) ended with EINTR: N". The statistics block gains `nested_eintr`.
+- **Tests:**
+  - Host: a SYNCOBJ_WAIT made from inside another wait's UpCall gets EINTR at once and is counted. The outer wait then completes, and the same wait made normally waits.
+  - Emulator: the status line.
+  - Totals: host 5,723, emulator 581,929, all passed. check-pic: 455 GOT entries, 452 moved. Module md5 4e4b759bf9c91eef492e25cfa2ea81e9 (the build run on the Pi). Kit 60.
+- **Pi** (this module, kit 53's V3DJob in a TaskWindow): all passed; 337 UpCalls, all claimed by TaskWindow, 0 nested. The GPU folder's 0.57 was loaded again afterwards.
+- **Why MWC can serve everything inside again:** a nested wait that's done returns 0 at once, and one that isn't returns EINTR at once. MWC 0.20's "leave GPU waits for later" (which cost 0 A.D. 2–4 fps) isn't needed with 0.58.
+
 ## 0.57: how busy the GPU was, in `*V3DRender requests` (3 December 2026)
 
 - **Why:** 0 A.D. and riscos-mesa (28test9/10) found the GPU itself may now be the limit in 0 A.D.'s fight. They asked for its busy time over a stretch, to see how near 100% it is.

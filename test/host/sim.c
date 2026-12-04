@@ -232,11 +232,19 @@ static int sleep_mode, sleep_calls, wakes;
 static volatile uint32_t *sleep_word;
 static void sim_finish (int q);
 static int sleep_ends;
+static int nested_mode, nested_ret, nested_file;	/* (0.58) MWC serving a wait inside */
+static struct drm_syncobj_wait *nested_sw;
+static int ioctl_ (int f, uint32_t req, void *arg);
 int
 plat_sleep (volatile uint32_t *word, int ends)
 {
   sleep_calls++;
   sleep_ends = ends;
+  if (nested_mode)
+    {
+      nested_mode = 0;
+      nested_ret = ioctl_ (nested_file, DRM_IOCTL_SYNCOBJ_WAIT, nested_sw);
+    }
   sleep_word = word;
   if (sleep_mode == 2)
     for (int q = 0; q < V3D_HW_QUEUES; q++)
@@ -1717,6 +1725,31 @@ test_052_sleep (void)
   CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == 0 && sleep_calls > c0 + 1);
   auto_finish = 0;
   CHECK (dev->sleepers == 0);
+  /* (0.58) a wait made inside another's UpCall (MWC serving a worker's
+     SWI there) ends with EINTR at once rather than blocking */
+  {
+    sleep_mode = 0;
+    dev->sleep_on = 0;
+    CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+    uint32_t out2 = syncobj (f, 0);
+    struct drm_v3d_submit_cl s3 = { .rcl_start = 5, .rcl_end = 6, .out_sync = out2 };
+    CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s3) == 0);
+    struct drm_syncobj_wait sw2 = sw;
+    sw2.handles = (uintptr_t) &out2;
+    nested_sw = &sw2;
+    nested_file = f;
+    nested_mode = 1;
+    nested_ret = 1;
+    uint32_t n0 = dev->stats.nested_eintr;
+    auto_finish = 1;
+    CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw) == 0);
+    auto_finish = 0;
+    CHECK (nested_ret == -V3D_EINTR && dev->stats.nested_eintr == n0 + 1);
+    CHECK (dev->in_upcall[f] == 0 && dev->sleepers == 0);
+    /* and another program's wait there (a TaskWindow's other task) isn't nested */
+    CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &sw2) == 0);
+    dev->sleep_on = 1;
+  }
   /* the sync-file wait: the time left after EINTR */
   sleep_mode = 1;
   CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);

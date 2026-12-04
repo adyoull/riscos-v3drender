@@ -207,6 +207,9 @@ struct v3d_stats
   /* (0.57) time any of the GPU's engines (bin, render, TFU, compute) had
      a job: the union, not the sum of the queues' busy_ns */
   uint64_t gpu_busy_ns;
+  /* (0.58) waits made inside another wait's UpCall 6 (a forwarded SWI
+     MWC served there) that weren't done: ended with EINTR at once */
+  uint32_t nested_eintr, pad5;
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -305,6 +308,10 @@ struct v3d_dev
   int sleep_on;				/* *V3DRender sleep on|off (off by default) */
   uint64_t wait_ns;			/* (0.56) time in the wait loop, all waits */
   uint64_t busy_since;			/* (0.57) when the GPU last went from idle to busy */
+  /* (0.58) a wait of this file is inside its UpCall 6 (where MWC may
+     serve this program's forwarded SWIs; a TaskWindow running another
+     task there has another file) */
+  uint8_t in_upcall[V3D_MAX_FILES];
   int sleepers;				/* words marked, all files */
   uint32_t sleep_mask[V3D_MAX_FILES];	/* marked words, a bit each */
   uint8_t sleep_next[V3D_MAX_FILES];

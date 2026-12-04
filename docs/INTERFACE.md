@@ -344,6 +344,7 @@ With `*V3DRender sleep on` or RISC3D reason 8 key `sleep` = 1 (0.53; off by defa
   - libdrm in riscos-mesa 20.3.5-27test11 and later asks again on EINTR and EAGAIN.
 - **Not claimed:** the wait goes on as before (WFI until the next interrupt).
 - **RISC3D reason 8 key `sleep` (0.53):** label "Let other threads run during GPU waits", unit "", minimum 0, maximum 1 (a tick box), -1 the default (off).
+- **(0.58) A wait inside another's UpCall:** if MWC (or anything) makes a V3DRender wait on the same file while a wait of that file is inside its UpCall 6, and the work isn't done, it ends at once with EINTR, so it can't hold the outer wait. libdrm asks again.
 - **Never sleep:** V3DRender's own waits (PRESENT's slots, job slots, closing, the desktop's 2D). They are mid-operation.
 
 ## RISC3D reason 8: settings (0.51, RISC3D 0.14's shape)

@@ -538,11 +538,24 @@ v3d_wait_fences_file (struct v3d_dev *v3d, int file,
 	    sleep_unmark (v3d, file, slot);
 	  return -V3D_ETIME;
 	}
+      /* (0.58) A wait made from inside another wait's UpCall 6 (MWC 0.19
+	 serves forwarded SWIs there) mustn't block: the outer wait can't
+	 return until it does, and its GPU work may depend on what the
+	 outer thread does next (Strada: 150-230 ms waits). End it at once
+	 with EINTR; libdrm asks again later, from user mode. */
+      if (may_sleep && v3d->in_upcall[file])
+	{
+	  sleep_unmark (v3d, file, slot);
+	  v3d->stats.nested_eintr++;
+	  return -V3D_EINTR;
+	}
       uint64_t t = plat_time_ns ();	/* (0.56) the counter, not centiseconds */
       if (may_sleep)
 	{
 	  v3d->stats.sleeps_asked++;
+	  v3d->in_upcall[file]++;
 	  int taken = plat_sleep (&v3d->poll[file][slot], ends);
+	  v3d->in_upcall[file]--;
 	  if (taken)
 	    {
 	      v3d->stats.sleeps_claimed++;
