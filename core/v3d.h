@@ -225,6 +225,7 @@ struct v3d_stats
      MWC served there) that weren't done: ended with EINTR at once */
   uint32_t nested_eintr, pad5;
   uint32_t pub_held, pub_shared_invals;	/* (0.59) */
+  uint32_t import_waits, import_wait_timeouts;	/* (0.60) */
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -455,6 +456,7 @@ int v3d_pages_unsafe (struct v3d_dev *v3d, const uint64_t *pa, uint32_t n);
 /* (Service_PagesSafe) they moved: imported BOs' pages at old[i] are now at
    new_[i]; their GPU page table entries follow, and jobs start again */
 void v3d_pages_safe (struct v3d_dev *v3d, const uint64_t *old, const uint64_t *new_, uint32_t n);
+void v3d_pages_moved (struct v3d_dev *v3d, const uint64_t *old, const uint64_t *new_, uint32_t n);	/* (0.60) */
 void v3d_dump_hang (struct v3d_dev *v3d, struct v3d_job *job);
 
 /* The dump of the first hung job (0.06), what *V3DDump saves: words.
@@ -490,6 +492,7 @@ int v3d_wait_fences_file (struct v3d_dev *v3d, int file,
 			  const struct v3d_fence *f, int n, int all,
 			  int64_t deadline_ns, int *first);
 int v3d_idle (struct v3d_dev *v3d);
+int v3d_bo_busy (struct v3d_dev *v3d, int bo);	/* (0.60) a job still uses it */
 void v3d_gpu_reset_now (struct v3d_dev *v3d);
 int64_t v3d_now_ns (void);
 

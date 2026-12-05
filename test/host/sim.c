@@ -730,15 +730,17 @@ test_old_struct_csd_reset (void)
   CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im2) == -V3D_EINVAL);
   im2.size = 0;
   CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im2) == -V3D_EINVAL);
-  /* used by a job, then closed: kept until the job is done, then out of the MMU */
+  /* used by a job, then closed: (0.60) the close waits for the job, then
+     it's out of the MMU */
   cl0 = cache_cleans;
   in0 = cache_invals;
   k5.bo_handles = (uintptr_t) &im.handle;
   CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &k5) == 0 && cache_cleans == cl0 + 1);
   struct drm_gem_close gci = { .handle = im.handle };
+  auto_finish = 1;
   CHECK (ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &gci) == 0);
-  CHECK (dev->bos[ibo].used && (pt[im.offset >> 12] & (1u << 28)));
-  sim_finish (V3D_RENDER);
+  auto_finish = 0;
+  CHECK (!busy[V3D_RENDER] && dev->stats.import_waits == 1);
   v3d_service (dev);
   CHECK (!dev->bos[ibo].used && !(pt[im.offset >> 12] & (1u << 28)));
   CHECK (dev->pages_used == used0);
@@ -3493,6 +3495,60 @@ test_059_fences (void)
   pub_got = 0;
 }
 
+/* (0.60) imported memory let go of (GEM_CLOSE, or the file closed) while a
+   job still uses it: V3DRender waits for the job first */
+static void
+test_060_import_let_go (void)
+{
+  setup (42);
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  static uint8_t mem[3 * 4096] __attribute__ ((aligned (4096)));
+  for (int round = 0; round < 2; round++)
+    {
+      int f = v3d_open (dev, 1);
+      struct drm_riscos_import_memory im = { .address = (uintptr_t) mem, .size = 8192 };
+      CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im) == 0);
+      int ibo = dev->files[f].handles[im.handle];
+      struct drm_v3d_submit_cl s = { .rcl_start = 5, .rcl_end = 6,
+				     .bo_handles = (uintptr_t) &im.handle, .bo_handle_count = 1 };
+      CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+      CHECK (v3d_bo_busy (dev, ibo));
+      uint32_t w0 = dev->stats.import_waits;
+      auto_finish = 1;
+      if (round == 0)
+	{
+	  struct drm_gem_close gc = { .handle = im.handle };
+	  CHECK (ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &gc) == 0);
+	}
+      else
+	v3d_close (dev, f);
+      auto_finish = 0;
+      CHECK (busy[V3D_RENDER] == 0 && dev->stats.import_waits == w0 + 1
+	     && dev->stats.import_wait_timeouts == 0);
+      if (round == 0)
+	{
+	  /* not busy: no wait */
+	  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im) == 0);
+	  struct drm_gem_close gc = { .handle = im.handle };
+	  CHECK (ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &gc) == 0 && dev->stats.import_waits == w0 + 1);
+	  v3d_close (dev, f);
+	}
+    }
+  /* (0.60) pages moved in pieces: hold kept until v3d_pages_safe */
+  int f = v3d_open (dev, 1);
+  struct drm_riscos_import_memory im = { .address = (uintptr_t) mem, .size = 8192 };
+  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im) == 0);
+  int ibo = dev->files[f].handles[im.handle];
+  uint64_t old = dev->bos[ibo].pa[1], nw = old + 0x100000;
+  CHECK (v3d_pages_unsafe (dev, &old, 1) == 1 && dev->hold);
+  v3d_pages_moved (dev, &old, &nw, 1);
+  CHECK (dev->hold && dev->bos[ibo].pa[1] == nw);
+  v3d_pages_safe (dev, 0, 0, 0);
+  CHECK (!dev->hold);
+  v3d_close (dev, f);
+  teardown ();
+}
+
 int
 main (void)
 {
@@ -3513,6 +3569,7 @@ main (void)
   test_051_peak_keep ();
   test_052_sleep ();
   test_059_fences ();
+  test_060_import_let_go ();
   test_030_tables ();
   test_031_present ();
   test_038_scale ();

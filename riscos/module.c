@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 59		/* 0.59 */
+#define VERSION 60		/* 0.60 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -1310,39 +1310,45 @@ block_pa (const uint32_t *e, int words)
   return words == 5 ? (uint64_t) e[3] | (uint64_t) e[4] << 32 : (uint64_t) e[2];
 }
 
+/* (0.60) in pieces, through static buffers: no RMA claim here, since
+   claiming memory while RISC OS is moving pages could move more */
+#define PAGES_PIECE 64
+static uint64_t pages_a[PAGES_PIECE], pages_b[PAGES_PIECE];
+
 static void
 pages_unsafe (const uint32_t *blk, uint32_t n, int words)
 {
   if (!n || !blk)
     return;
-  uint64_t *pa = plat_alloc (n * sizeof *pa);
-  if (!pa)
+  for (uint32_t i0 = 0; i0 < n; i0 += PAGES_PIECE)
     {
-      dev->hold = 1;			/* can't tell: hold everything until safe */
-      return;
+      uint32_t k = n - i0 < PAGES_PIECE ? n - i0 : PAGES_PIECE;
+      for (uint32_t i = 0; i < k; i++)
+	pages_a[i] = block_pa (blk + (i0 + i) * words, words);
+      if (v3d_pages_unsafe (dev, pages_a, k))
+	return;				/* held: the rest needn't be looked at */
     }
-  for (uint32_t i = 0; i < n; i++)
-    pa[i] = block_pa (blk + i * words, words);
-  v3d_pages_unsafe (dev, pa, n);
-  plat_free (pa);
 }
 
 static void
 pages_safe (const uint32_t *before, const uint32_t *after, uint32_t n, int words)
 {
-  uint64_t *pa = n ? plat_alloc (2 * n * sizeof *pa) : 0;
-  if (!pa)
+  if (!n || !before || !after)
     {
       v3d_pages_safe (dev, 0, 0, 0);	/* at least start jobs again */
       return;
     }
-  for (uint32_t i = 0; i < n; i++)
+  for (uint32_t i0 = 0; i0 < n; i0 += PAGES_PIECE)
     {
-      pa[i] = block_pa (before + i * words, words);
-      pa[n + i] = block_pa (after + i * words, words);
+      uint32_t k = n - i0 < PAGES_PIECE ? n - i0 : PAGES_PIECE;
+      for (uint32_t i = 0; i < k; i++)
+	{
+	  pages_a[i] = block_pa (before + (i0 + i) * words, words);
+	  pages_b[i] = block_pa (after + (i0 + i) * words, words);
+	}
+      v3d_pages_moved (dev, pages_a, pages_b, k);
     }
-  v3d_pages_safe (dev, pa, pa + n, n);
-  plat_free (pa);
+  v3d_pages_safe (dev, 0, 0, 0);	/* then jobs start again */
 }
 
 oserror *
@@ -2890,6 +2896,15 @@ memory_done:;
       write0 (" imported pages, ");
       write_dec (s->page_moves);
       write0 (" times (the GPU waited)");
+      newline ();
+    }
+  if (s->import_waits)			/* (0.60) */
+    {
+      write0 ("Imported memory let go of while the GPU used it: ");
+      write_dec (s->import_waits);
+      write0 (" times (waited for its jobs; ");
+      write_dec (s->import_wait_timeouts);
+      write0 (" over 2 s)");
       newline ();
     }
   if (dev->pctr.n)			/* (0.45) */

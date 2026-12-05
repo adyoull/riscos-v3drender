@@ -116,6 +116,10 @@ drm_riscos_import_memory { __u64 address; __u32 size, handle, offset, flags;
 - V3DRender looks up each page's physical address (OS_Memory 65) and maps
   them in the GPU's MMU. Nothing is copied or zeroed.
 - `MMAP_BO` gives back the program's own address.
+- (0.60) **Letting go waits for the GPU:** `GEM_CLOSE` of an imported BO,
+  or closing the file, first waits (up to 2 s) for jobs still using it. The
+  program may then free the memory, or end and have RISC OS reuse its pages,
+  at once (Linux pins such pages instead). `*V3DRender` counts these waits.
 - The caches are kept as for a cached BO, unless `flags` has
   **`DRM_RISCOS_IMPORT_UNCACHED`** (1, since 0.13): the CPU doesn't cache
   this memory (screen memory, screen banks), so V3DRender does no cache

@@ -243,6 +243,29 @@ v3d_open (struct v3d_dev *v3d, uint32_t owner)
 
 /* The file's handles go; jobs still running keep their own references
    to the BOs (Linux: v3d_postclose). */
+/* (0.60) memory a program imported may be freed (or the program end and
+   RISC OS reuse its pages) as soon as it lets go of it: GEM_CLOSE, or its
+   file closed. Linux pins such pages; here, wait (up to 2 s) for the jobs
+   that still use it first. */
+static void
+wait_imported (struct v3d_dev *v3d, int bo)
+{
+  if (!v3d->bos[bo].imported || !v3d_bo_busy (v3d, bo))
+    return;
+  struct v3d_fence fences[V3D_NQ];
+  for (int q = 0; q < V3D_NQ; q++)
+    {
+      fences[q].q = (uint32_t) q;
+      fences[q].seq = v3d->bos[bo].last[q];
+    }
+  v3d->stats.import_waits++;
+  if (v3d_wait_fences (v3d, fences, V3D_NQ, 1, v3d_now_ns () + 2000000000LL, 0))
+    {
+      v3d->stats.import_wait_timeouts++;
+      plat_log (v3d, "Imported memory let go of while the GPU still used it", 0);
+    }
+}
+
 void
 v3d_close (struct v3d_dev *v3d, int f)
 {
@@ -264,6 +287,9 @@ v3d_close (struct v3d_dev *v3d, int f)
       file->pub_on = 0;
       memset (pub_file (v3d, f), 0, V3D_PUB_FILE_BYTES);
     }
+  for (uint32_t h = 1; h < file->nhandles; h++)
+    if (file->handles[h])
+      wait_imported (v3d, file->handles[h]);	/* (0.60) */
   for (uint32_t h = 1; h < file->nhandles; h++)
     if (file->handles[h])
       v3d_bo_put (v3d, file->handles[h]);
@@ -433,6 +459,7 @@ gem_close (struct v3d_dev *v3d, int f, struct drm_gem_close *args)
   int bo = lookup_bo (v3d, f, args->handle);
   if (!bo)
     return -V3D_EINVAL;
+  wait_imported (v3d, bo);		/* (0.60) */
   v3d->files[f].handles[args->handle] = 0;
   pub_bo_clear (v3d, f, args->handle);	/* (0.59) */
   if (v3d->bos[bo].file == f && v3d->bos[bo].handle == args->handle)

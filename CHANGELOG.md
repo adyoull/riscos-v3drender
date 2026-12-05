@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.60: letting go of imported memory waits for the GPU; no memory claims while RISC OS moves pages (5 December 2026)
+
+- **Why:** Strada read V3DRender's source while finding its close lock. That turned out to be Strada's own loader, fixed in 0.0.0.145. Along the way it noted three things in V3DRender, all confirmed in the code:
+  1. **Closing a file, or `GEM_CLOSE` of an imported BO, didn't wait for jobs still using the memory.** Jobs kept their reference to the BO, but not to the program's pages. A program that ends (RISC OS frees its slot) or frees the memory straight after could have its old pages written by the GPU after they were reused.
+  2. **Service_PagesUnsafe claimed RMA** (`plat_alloc`) to convert the page list. Claiming memory while RISC OS is moving pages can move more.
+  3. **Its wait for running jobs timed out on OS_ReadMonotonicTime.** That clock doesn't advance with interrupts off, so a hung job could hold it forever.
+- **0.60:**
+  1. `GEM_CLOSE` of an imported BO and `v3d_close` (for every imported BO the file holds) wait for its jobs first, up to 2 s (the hang check resets a hung job within that). Plain V3DRender BOs are unchanged: their pages are V3DRender's own until the jobs end. `*V3DRender` shows "Imported memory let go of while the GPU used it: N times (waited for its jobs; N over 2 s)". Statistics gain `import_waits` and `import_wait_timeouts`.
+  2. The page lists are converted 64 at a time into static buffers, with no RMA claim. A new `v3d_pages_moved` updates the PTEs for each piece, and `v3d_pages_safe` then starts jobs again once.
+  3. The wait in PagesUnsafe is timed with the CPU's counter (`plat_time_ns`), 1 s.
+- **Tests:** host 5,802 (test_060: GEM_CLOSE and close while a job uses an import, no wait when idle, pages in pieces keep the hold). Emulator: PagesUnsafe/Safe make no OS_Module claim and PagesUnsafe doesn't read RISC OS's clock. Totals: host 5,802, emulator 582,480, all passed. check-pic: 465 GOT entries, 462 moved. Module md5 ae3ac51334d23aa37e6d3d3966ad4838. Kit 62.
+- **Pi** (this module from `$.Test.V60`, kit V3DJob in a TaskWindow): all passed, test 20 included; 0 timeouts or MMU errors. The GPU folder's 0.59 was loaded again afterwards, with 2D on.
+
 ## 0.59: fences a program reads without a SWI; app-slot cache work only in the program's own context (4 December 2026)
 
 - **Why:**

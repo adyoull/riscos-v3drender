@@ -947,6 +947,12 @@ bo_gpu_busy (struct v3d_dev *v3d, const struct v3d_bo *b)
   return 0;
 }
 
+int
+v3d_bo_busy (struct v3d_dev *v3d, int bo)
+{
+  return bo_gpu_busy (v3d, &v3d->bos[bo]);
+}
+
 /* Stale BOs are invalidated once their last job is done: the CPU can't
    be reading them before then (it waits first, and the wait's request
    ends here), and each invalidate of a big BO costs real time (0.15:
@@ -1118,8 +1124,9 @@ v3d_pages_unsafe (struct v3d_dev *v3d, const uint64_t *pa, uint32_t n)
   v3d->hold = 1;
   v3d->stats.page_moves++;
   /* the jobs running now finish; the interrupt is polled, since this may
-     come with interrupts off */
-  uint32_t t0 = plat_time_cs ();
+     come with interrupts off ((0.60) and so timed by the CPU's counter:
+     RISC OS's centisecond clock doesn't move with interrupts off) */
+  uint64_t t0 = plat_time_ns ();
   for (;;)
     {
       unsigned s = plat_irq_off ();
@@ -1136,7 +1143,7 @@ v3d_pages_unsafe (struct v3d_dev *v3d, const uint64_t *pa, uint32_t n)
       plat_irq_restore (s);
       if (!busy)
 	break;
-      if (plat_time_cs () - t0 > 100)
+      if (plat_time_ns () - t0 > 1000000000u)
 	{
 	  plat_log (v3d, "Pages moving while the GPU is still busy", 0);
 	  break;
@@ -1147,6 +1154,21 @@ v3d_pages_unsafe (struct v3d_dev *v3d, const uint64_t *pa, uint32_t n)
 
 void
 v3d_pages_safe (struct v3d_dev *v3d, const uint64_t *old, const uint64_t *new_, uint32_t n)
+{
+  v3d_pages_moved (v3d, old, new_, n);
+  if (v3d->hold)
+    {
+      v3d->hold = 0;
+      unsigned s = plat_irq_off ();
+      v3d_pump (v3d);
+      plat_irq_restore (s);
+    }
+}
+
+/* (0.60) the PTEs alone, for a block given in pieces; v3d_pages_safe
+   (with none) then starts jobs again */
+void
+v3d_pages_moved (struct v3d_dev *v3d, const uint64_t *old, const uint64_t *new_, uint32_t n)
 {
   for (int bo = 1; bo < (int) v3d->nbos; bo++)
     {
@@ -1165,12 +1187,5 @@ v3d_pages_safe (struct v3d_dev *v3d, const uint64_t *old, const uint64_t *new_, 
 	    }
       if (changed)
 	v3d_mmu_insert_ptes (v3d, bo);
-    }
-  if (v3d->hold)
-    {
-      v3d->hold = 0;
-      unsigned s = plat_irq_off ();
-      v3d_pump (v3d);
-      plat_irq_restore (s);
     }
 }

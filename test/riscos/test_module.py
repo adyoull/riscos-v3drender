@@ -626,7 +626,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 59 and out[8] != 0, "version 0.59, statistics in r8")
+    check(out[0] == 60 and out[8] != 0, "version 0.60, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -1028,9 +1028,13 @@ def main():
     old, new = 0x500002000, 0x600005000
     m.uc.mem_write(PB, struct.pack("<5I", 0x500002, UMEM + 0x2000, 0, old & 0xFFFFFFFF, old >> 32))
     m.uc.mem_write(PB + 20, struct.pack("<5I", 0x600005, UMEM + 0x2000, 0, new & 0xFFFFFFFF, new >> 32))
+    sw0 = len(m.swis)
     m.call(mod.base + mod.service, {1: 0xE3, 2: PB, 3: 1, 12: m.pw})
     m.uc.mem_write(PB + 40, struct.pack("<3I", 0x1234, 0x9000, 0x1234000))
     m.call(mod.base + mod.service, {1: 0x8E, 2: PB + 40, 3: 1, 12: m.pw})
+    check(0x1E not in m.swis[sw0:] and 0x42 not in m.swis[sw0:],
+          "(0.60) PagesUnsafe claims no memory and doesn't read RISC OS's clock (%r)"
+          % [hex(x) for x in m.swis[sw0:]])
     n0 = len(m.started)
     m.uc.mem_write(hlist, struct.pack("<II", ch, ih))
     cl = struct.pack("<9I4xQ4IQ", 0x1000, 0x1040, 0x2000, 0x2040, 0, 0, sync,
@@ -1039,7 +1043,9 @@ def main():
     check(ret == 0 and len(m.started) == n0, "pages moving: the job waits (%d started)" % (len(m.started) - n0))
     m.call(mod.base + mod.service, {1: 0x8F, 2: 1, 3: PB + 40, 4: PB + 40, 12: m.pw})
     check(len(m.started) == n0, "the 32-bit PagesSafe inside the 64-bit pair changes nothing")
+    sw0 = len(m.swis)
     m.call(mod.base + mod.service, {1: 0xE4, 2: 1, 3: PB, 4: PB + 20, 12: m.pw})
+    check(0x1E not in m.swis[sw0:], "(0.60) PagesSafe claims no memory")
     pte = m.word(pt["base"] + ((ioff >> 12) + 1) * 4)
     check((pte & 0xFFFFFF) == (new >> 12) & 0xFFFFFF and pte & (1 << 28),
           "the moved page's PTE follows it (&%08X)" % pte)
@@ -2461,7 +2467,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.59: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.60: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

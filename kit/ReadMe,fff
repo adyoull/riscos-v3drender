@@ -1,3 +1,7 @@
+V3DRender 0.60: kit 62
+======================
+Same tests as kit 61; Check, Scale and BOFrag load 0.60.
+
 V3DRender 0.59: kit 61
 ======================
 Check, Scale and BOFrag load 0.59. V3DJob adds test 20: the published
