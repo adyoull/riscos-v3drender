@@ -46,6 +46,20 @@ RISC OS 5:
 - GPU waits that can let a program's other threads run, through
   UnixLib (`*V3DRender sleep on`, off by default until UnixLib's handler
   is released) (0.52; a word per wait and a Configure setting in 0.53).
+- 64 MB of address space taken at first use, not 256 (0.55); the GPU's
+  page table found even when no free 4 MB run is left (0.54).
+- `*V3DRender requests`: each kind of request's calls, time in V3DRender
+  and time waiting, and how busy each part of the GPU was (0.56, 0.57).
+- Works with the Multicore module's worker cores: a wait made while
+  another of the same program's waits is serving them never blocks (0.58).
+- Fences a program can read without a SWI (0.59): each queue's last
+  finished job and each sync object's and buffer's last jobs, in memory
+  every task and core can read. With riscos-mesa's `V3DM$Fences`, a
+  finished GPU wait costs no request at all (11,711 buffer checks became
+  12 in a test).
+- A program's own memory given to the GPU is let go of only once the GPU
+  has finished with it, and nothing is claimed while RISC OS moves pages
+  (0.60).
 - Statistics and the GPU's performance counters for RISC3D's
   !RISC3DStats (0.44 to 0.46); `*V3DRender counters` from the command
   line. The Pi 4's shading rate measured with them (0.47).
