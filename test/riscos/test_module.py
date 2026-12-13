@@ -626,14 +626,14 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 60 and out[8] != 0, "version 0.60, statistics in r8")
+    check(out[0] == 61 and out[8] != 0, "version 0.61, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
     # RISC3D: registered as a DRM device; its calls open, describe, close
     d = m.risc3d
-    check(d is not None and d["flags"] == 249 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
+    check(d is not None and d["flags"] == 505 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
           and "RISC3D_Register" in m.swi_lookups,
           "registered with RISC3D as a DRM device (%s)" % d)
     if d:
@@ -1021,6 +1021,28 @@ def main():
         ioctl(R["IOCTL_GEM_CLOSE"], struct.pack("<II", struct.unpack("<QIIII", b2)[2], 0))
     ret2, b2 = ioctl(R["IOCTL_IMPORT_MEMORY"], struct.pack("<QIIII", UMEM + 0x5000, 0x1000, 0, 0, 8))
     check(ret2 == -22, "(0.40) an unknown import flag refused")
+    # (0.61) RISC3D 0.16's reason 11 (import) and 10 (reserve): the same
+    # code as 'R' 2 and 5, the file as V3DRender_Open gave it
+    def neg(x):
+        return x - (1 << 32) if x & 0x80000000 else x
+    o, v, _ = m.call(d["entry"], {0: 11, 1: f, 2: UMEM + 0x7000, 3: 0x1000, 4: 0, 12: d["r12"]})
+    check(not v and o[0] == 0 and o[1] and o[2], "(0.61) reason 11 imports: handle %d at GPU &%X" % (o[1], o[2]))
+    if not v and o[0] == 0:
+        pte = m.word(pt["base"] + (o[2] >> 12) * 4)
+        check(pte & (1 << 28), "(0.61) and the GPU's MMU maps it")
+        ioctl(R["IOCTL_GEM_CLOSE"], struct.pack("<II", o[1], 0))
+    o, v, _ = m.call(d["entry"], {0: 11, 1: f, 2: UMEM + 0x7004, 3: 0x1000, 4: 0, 12: d["r12"]})
+    check(not v and neg(o[0]) == -22 and o[1] == 0, "(0.61) reason 11: not page-aligned, -EINVAL")
+    o, v, _ = m.call(d["entry"], {0: 11, 1: f, 2: UMEM + 0x7000, 3: 0x1000, 4: 8, 12: d["r12"]})
+    check(not v and neg(o[0]) == -22, "(0.61) reason 11: an unknown flag, -EINVAL")
+    o, v, _ = m.call(d["entry"], {0: 11, 1: 99, 2: UMEM + 0x7000, 3: 0x1000, 4: 0, 12: d["r12"]})
+    check(not v and neg(o[0]) == -22, "(0.61) reason 11: not a file, -EINVAL")
+    o, v, _ = m.call(d["entry"], {0: 10, 1: f, 2: 1 << 20, 3: 2, 12: d["r12"]})
+    check(not v and o[0] == 0, "(0.61) reason 10: a keep-only reserve")
+    o, v, _ = m.call(d["entry"], {0: 10, 1: f, 2: 1 << 20, 3: 4, 12: d["r12"]})
+    check(not v and neg(o[0]) == -22, "(0.61) reason 10: an unknown flag, -EINVAL")
+    o, v, _ = m.call(d["entry"], {0: 10, 1: f, 2: 0, 3: 0, 12: d["r12"]})
+    check(not v and o[0] == 0, "(0.61) reason 10: 0 bytes withdraws")
     # (0.23) the OS moves one of the imported pages: no job starts between
     # Service_PagesUnsafe64 and Service_PagesSafe64, then the GPU's MMU
     # points at the page's new place. The 32-bit pair inside is ignored.
@@ -1729,9 +1751,33 @@ def test_031_present(data):
     check(present(count=0) == -22, "(0.31) the VDU writing outside the framestore: -EINVAL")
     m.vdu[148] = 0xFE000000
     check(present(handle=77) == -2, "(0.31) a bad handle: -ENOENT")
+    # (0.61) RISC3D 0.16's reason 9: struct r3d_present, the same code as 'R' 4
+    d = m.risc3d
+    check(d is not None and d["flags"] & 256, "(0.61) registered with flags bit 8")
+    BLK = A + 0x400
+
+    def present9(layout=0, flags=0, count=2, pitch=2560, size=64, pitch2=0, handle=None, fence=0x5A5A5A5A):
+        m.uc.mem_write(BLK, struct.pack("<16I", size, h if handle is None else handle, 0x34324241, layout,
+                                        pitch, 640, 480, flags, 0, 0, count, RECTS, 0, 0, pitch2, fence))
+        o, v, _ = m.call(d["entry"], {0: 9, 1: f, 2: BLK, 12: d["r12"]})
+        check(not v, "(0.61) reason 9 returns with V clear")
+        return o[0] - (1 << 32) if o[0] & 0x80000000 else o[0]
+    check(present9(count=0) == 0, "(0.61) reason 9: a check without drawing")
+    check(m.word(BLK + 60) == 0, "(0.61) reason 9: fence written 0 (V3DRender signals out_sync)")
+    n = len(m.started)
+    check(present9() == 0 and len([s2 for s2 in m.started[n:] if s2[0] == "render"]) == 1,
+          "(0.61) reason 9: drawn, one render job as 'R' 4")
+    check(present9(flags=1) == -95, "(0.61) reason 9: vsync, -EOPNOTSUPP")
+    check(present9(layout=3) == -22, "(0.61) reason 9: a VC4 layout, -EINVAL")
+    check(present9(flags=4) == -22, "(0.61) reason 9: bilinear without scale, -EINVAL")
+    check(present9(flags=8) == -22, "(0.61) reason 9: an unknown flag, -EINVAL")
+    check(present9(pitch2=4) == -22, "(0.61) reason 9: pitch2 not 0, -EINVAL")
+    check(present9(size=40) == -22, "(0.61) reason 9: too short, -EINVAL")
+    check(present9(size=48, count=0) == 0, "(0.61) reason 9: 48 bytes is enough")
+    check(present9(handle=77) == -2, "(0.61) reason 9: a bad handle, -ENOENT")
     m.output = ""
     mod.command("V3DRender")
-    check("Presents:              4 (" in m.output and "refused:" in m.output,
+    check("Presents:              5 (" in m.output and "refused:" in m.output,
           "(0.31) *V3DRender shows them:\n%s" % [l for l in m.output.splitlines() if "resent" in l or "refused" in l])
     # (0.42) *V3DRender presents: each asked for, oldest first
     m.output = ""
@@ -2467,7 +2513,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.60: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.61: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

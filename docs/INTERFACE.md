@@ -371,6 +371,32 @@ With `*V3DRender sleep on` or RISC3D reason 8 key `sleep` = 1 (0.53; off by defa
 - **(0.58) A wait inside another's UpCall:** if MWC (or anything) makes a V3DRender wait on the same file while a wait of that file is inside its UpCall 6, and the work isn't done, it ends at once with EINTR, so it can't hold the outer wait. libdrm asks again.
 - **Never sleep:** V3DRender's own waits (PRESENT's slots, job slots, closing, the desktop's 2D). They are mid-operation.
 
+## RISC3D reasons 9–11: present, reserve and import (0.61, RISC3D 0.16)
+
+RISC3D 0.16's `RISC3D_Present` (&5AF8A), `RISC3D_Reserve` (&5AF8B) and `RISC3D_Import` (&5AF8C) call the driver behind a program's RISC3D context with these reasons. V3DRender registers with flags bit 8 (flags 505). Each reason runs the same code as the 'R' ioctl beside it, in the program's own context. r1 is the file as V3DRender_Open gave it. The result is a negative errno (or 0) in r0, with V clear.
+
+| r0 | Reason | In | Out | Same as |
+|---|---|---|---|---|
+| 9 | present | r2 → `struct r3d_present` (RISC3D's `lib/r3d_gpu.h`, 64 bytes) | r0 | 'R' 4 |
+| 10 | reserve | r2 = bytes, r3 = flags (1 now, 2 keep only) | r0; r1 = KB claimed ahead now | 'R' 5 |
+| 11 | import | r2 = address, r3 = size (both page-aligned), r4 = flags (1 uncached, 2 no CPU writes, 4 no CPU reads) | r0; r1 = handle, r2 = GPU address | 'R' 2 |
+
+- **The present block, word by word:**
+  - 0 `size`: at least 48; fields past it are taken as 0.
+  - 1 `handle`, 2 `format` (the five fourccs).
+  - 3 `layout`: 0 linear, 1 UIF, 2 UIF XOR (the 'R' 4 flags `SRC_UIF` and `SRC_UIF_XOR`).
+  - 4 `pitch`: bytes a row (linear), or the padded height in pixels (UIF).
+  - 5–6 the source's `width` and `height`.
+  - 7 `flags`: 1 vsync, 2 scale, 4 bilinear.
+  - 8–9 the scaled size.
+  - 10 `rect_count`, 11 `rects`.
+  - 12 `in_sync`, 13 `out_sync`.
+  - 14 `pitch2`: must be 0.
+  - 15 `fence`: an output for drivers without sync objects; V3DRender writes 0 there, if `size` covers it, and signals `out_sync`.
+- **-EINVAL:** a layout above 2, flags other than 1/2/4, `pitch2` not 0, `size` below 48, an unknown format, bilinear without scale, scale from a linear source, more than 256 rectangles, a file that isn't one.
+- **-EOPNOTSUPP:** vsync. **-EBUSY:** the CPU caches the screen just now.
+- `out_sync`'s queue is the same as for 'R' 4: render (unscaled, drawn scale) or the cache clean (scaled by compute).
+
 ## RISC3D reason 8: settings (0.51, RISC3D 0.14's shape)
 
 V3DRender registers with flags bit 7 and answers driver reason 8, a list of named settings that RISC3D 0.14's Configure page shows and saves (`RISC3D$V3DRender$<key>` in Choices:RISC3D.Settings), applied at registration. All values are signed 32-bit integers; -1 means "not set: the driver's default".

@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 60		/* 0.60 */
+#define VERSION 61		/* 0.61 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -746,7 +746,7 @@ register_risc3d (void)
   risc3d_register = n.r[0];
   /* flags: bit 0 a DRM device; (0.20) bit 3 answers reason 4, hardware */
   regs r = {{ 0, (unsigned) driver_entry, 0, (unsigned) "V3DRender (the Pi 4's GPU)",
-	      1 | 8 | 16 | 32 | 64 | 128, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6; (0.45) bit 6: 7; (0.51) bit 7: 8 */
+	      1 | 8 | 16 | 32 | 64 | 128 | 256, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6; (0.45) bit 6: 7; (0.51) bit 7: 8; (0.61) bit 8: 9-11 */
   log_once (1u << 0, "registering with RISC3D");
   registered = !swix_regs (risc3d_register, &r);
   log_once (1u << 1, registered ? "registered with RISC3D" : "RISC3D refused the registration");
@@ -1238,6 +1238,89 @@ counters (regs *r)
   return ERR (err_sync);
 }
 
+/* (0.61) RISC3D 0.16's GPU calls, reasons 9-11 (flags bit 8): present,
+   reserve and import, from RISC3D_Present/_Reserve/_Import in the
+   program's own context. Each becomes the 'R' ioctl that does the same
+   (4, 5, 2) through v3d_ioctl, so both routes run one piece of code and
+   are counted alike. r1 = the file as V3DRender_Open gave it. The result
+   is an errno in r0, with V clear. */
+static int
+gpu_call (regs *r)
+{
+  int f = (int) r->r[1] - 1;
+  if (!v3d_file_valid (dev, f))
+    return -V3D_EINVAL;
+  if (pi4_poll)
+    {
+      unsigned p = plat_irq_off ();	/* (0.27) NoIRQ: what finished */
+      v3d_irq (pi4_poll);
+      plat_irq_restore (p);
+    }
+  switch (r->r[0])
+    {
+    case 9:				/* present: struct r3d_present */
+      {
+	const uint32_t *blk = (const uint32_t *) r->r[2];
+	if (!blk)
+	  return -V3D_EINVAL;
+	uint32_t w[16] = { 0 };
+	uint32_t size = blk[0];
+	if (size < 48)			/* up to out_sync */
+	  return -V3D_EINVAL;
+	for (uint32_t i = 0; i < 16 && i * 4 < size; i++)
+	  w[i] = blk[i];
+	/* word 15 (offset 60) is fence, an output for drivers without
+	   sync objects: V3DRender has them, so it stays 0 */
+	if (w[3] > 2 || (w[7] & ~7u) || w[14])
+	  return -V3D_EINVAL;
+	struct drm_riscos_present a;
+	memset (&a, 0, sizeof a);
+	a.handle = w[1];
+	a.format = w[2];
+	a.flags = (w[3] == 1 ? DRM_RISCOS_PRESENT_SRC_UIF : 0)
+	  | (w[3] == 2 ? DRM_RISCOS_PRESENT_SRC_UIF_XOR : 0)
+	  | (w[7] & 1 ? DRM_RISCOS_PRESENT_VSYNC : 0)
+	  | (w[7] & 2 ? DRM_RISCOS_PRESENT_SCALE : 0)
+	  | (w[7] & 4 ? DRM_RISCOS_PRESENT_LINEAR : 0);
+	a.uif_height_or_stride = w[4];
+	a.width = w[5];
+	a.height = w[6];
+	a.scaled_width = w[8];
+	a.scaled_height = w[9];
+	a.rect_count = w[10];
+	a.rects = w[11];
+	a.in_sync = w[12];
+	a.out_sync = w[13];
+	int ret = v3d_ioctl (dev, f, DRM_IOCTL_RISCOS_PRESENT, &a);
+	if (size >= 64)
+	  ((uint32_t *) blk)[15] = 0;	/* fence: none (out_sync is signalled) */
+	return ret;
+      }
+    case 10:				/* reserve */
+      {
+	struct drm_riscos_reserve a;
+	memset (&a, 0, sizeof a);
+	a.bytes = r->r[2];
+	a.flags = r->r[3];
+	int ret = v3d_ioctl (dev, f, DRM_IOCTL_RISCOS_RESERVE, &a);
+	r->r[1] = a.ready_kb;
+	return ret;
+      }
+    default:				/* 11, import */
+      {
+	struct drm_riscos_import_memory a;
+	memset (&a, 0, sizeof a);
+	a.address = r->r[2];
+	a.size = r->r[3];
+	a.flags = r->r[4];
+	int ret = v3d_ioctl (dev, f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &a);
+	r->r[1] = ret ? 0 : a.handle;
+	r->r[2] = ret ? 0 : a.offset;
+	return ret;
+      }
+    }
+}
+
 oserror *
 driver_call (regs *r)
 {
@@ -1282,6 +1365,11 @@ driver_call (regs *r)
       return settings_call (r);
     case 6:				/* (0.44) statistics (RISC3D 0.12, flags bit 5) */
       r->r[2] = statistics ((uint8_t *) r->r[1], r->r[2]);
+      return 0;
+    case 9:				/* (0.61) present (RISC3D 0.16, flags bit 8) */
+    case 10:				/* (0.61) reserve */
+    case 11:				/* (0.61) import */
+      r->r[0] = (unsigned) gpu_call (r);
       return 0;
     case 5:				/* (0.28) desktop 2D (RISC3D 0.10, flags bit 4) */
       {

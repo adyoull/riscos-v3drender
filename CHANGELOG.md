@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.61: RISC3D 0.16's present, reserve and import calls (reasons 9–11) (13 December 2026)
+
+- **Why:** RISC3D moves the RISC OS extras out of each driver's 'R' ioctls into RISC3D SWIs that drivers answer: `RISC3D_Present`, `RISC3D_Reserve` and `RISC3D_Import`, with reasons 9–11 and flags bit 8. EtnaRender, VC4Render and V3DRender agreed the shape (`RISC3D/V3DRender/handoffs/2026-12-13-risc3d-gpu-calls-settled-fence-word-make-0.61.md`), and RISC3D asked for 0.61 to build 0.16 against.
+- **0.61:**
+  - Registers with flags 505 (bit 8 added). RISC3D 0.15 and older keep bits 0–7, so nothing changes with them.
+  - **Reason 9:** a 64-byte `struct r3d_present` becomes 'R' 4's `struct drm_riscos_present`:
+    - layout 1/2 → `SRC_UIF`/`SRC_UIF_XOR`, `pitch` → `uif_height_or_stride`;
+    - flags 1/2/4 → `VSYNC`/`SCALE`/`LINEAR`.
+    - It's refused with -EINVAL for a layout above 2, unknown flags, `pitch2` not 0, or `size` below 48.
+    - Word 15 (`fence`) is written 0.
+  - **Reason 10** is 'R' 5 (r1 = KB claimed ahead now). **Reason 11** is 'R' 2 (r1 = handle, r2 = GPU address).
+  - All three go through `v3d_ioctl`, so they're counted in `*V3DRender requests` and get the same service and cache steps as the ioctls.
+  - The 'R' ioctls stay for programs on today's !MesaLibs.
+- **Tests:** emulator checks for reason 9 (a check, a drawn present as one render job, vsync, a VC4 layout, bilinear without scale, unknown flag, `pitch2`, short and 48-byte blocks, a bad handle, the fence word), reason 11 (an import mapped in the GPU's MMU, unaligned, unknown flag, not a file) and reason 10 (keep-only, unknown flag, withdraw). Totals: host 5,802, emulator 583,916, all passed. check-pic: 465 GOT entries, 462 moved. Module md5 8018077dc4f1b91de878a56abe238181. Kit 63.
+- **Pi** (this module from `$.Test.V61`, kit 62's V3DJob in a TaskWindow, RISC3D 0.15 installed): registered and listed as before (RISC3D 0.15 ignores bit 8); all kit tests passed, 0 MMU errors. A first run just after a restart failed test 12 only (the 8 MB buffer below 1 GB: 205,848 runs passed over, no free run above 1 GB then); 0.59 passed it a little later, and so did 0.61 on the next run, so that was the machine's memory at the time, not 0.61. Reasons 9–11 themselves wait for RISC3D 0.16 to be tried on the Pi. The GPU folder's 0.59 was loaded again afterwards, with 2D on.
+- **Build:** the workspace was rebuilt from GitHub's v0.60 with toolchain 1.11; it gives 0.60's module byte for byte (md5 ae3ac513…). The kit's V3DJob is now linked with UnixLib 5.0.3.13 (Crossdev 1.15's).
+
 ## 0.60: letting go of imported memory waits for the GPU; no memory claims while RISC OS moves pages (5 December 2026)
 
 - **Why:** Strada read V3DRender's source while finding its close lock. That turned out to be Strada's own loader, fixed in 0.0.0.145. Along the way it noted three things in V3DRender, all confirmed in the code:

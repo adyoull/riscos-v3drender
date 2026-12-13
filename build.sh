@@ -97,7 +97,7 @@ grep -q "Hung: bin job" out/obj/hang.txt && grep -q "Wait on Semaphore" out/obj/
   && grep -q "Clear Colors\|Tile Rendering Mode Cfg" out/obj/hang.txt && echo "v3ddump: ok" || { echo "v3ddump: FAIL"; exit 1; }
 AC="-std=gnu11 -O2 -mfpu=vfpv3 -mfloat-abi=hard -Wall -Wextra -Werror"
 # (0.38) UNIXLIB_DIR: a folder with another libunixlib.a to link the kit
-# with (riscos-unixlib 5.0.3.12: 5.0.3.11 with word-aligned .data); else the
+# with (riscos-unixlib 5.0.3.13, Crossdev 1.15's, from 0.61); else the
 # toolchain's (1.11's UnixLib stops V3DJob at start-up now and then)
 UL=${UNIXLIB_DIR:+-L$UNIXLIB_DIR}
 ${T}gcc $AC -Iinclude -Ikit/src -Icore -static $UL -o out/obj/v3djob.elf kit/src/v3djob.c \
