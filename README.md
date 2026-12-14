@@ -60,6 +60,9 @@ RISC OS 5:
 - A program's own memory given to the GPU is let go of only once the GPU
   has finished with it, and nothing is claimed while RISC OS moves pages
   (0.60).
+- Answers RISC3D 0.16's `RISC3D_Present`, `RISC3D_Reserve` and
+  `RISC3D_Import` (driver reasons 9–11) with the same code as its own
+  present, reserve and import requests (0.61).
 - Statistics and the GPU's performance counters for RISC3D's
   !RISC3DStats (0.44 to 0.46); `*V3DRender counters` from the command
   line. The Pi 4's shading rate measured with them (0.47).
