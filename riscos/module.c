@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 61		/* 0.61 */
+#define VERSION 62		/* 0.62 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -93,6 +93,11 @@ static char *put_hex (char *b, char *end, uint32_t v);
    happens, so a machine that stops later in its boot (Chris Hughes's CM4)
    shows how far it got; never in page-moving service calls */
 static uint32_t logged_once;
+/* (0.62) the screen a file last presented to or probed (RISC3D 0.17's
+   -ESTALE): the framestore, its bank, size, format and line length.
+   0: none yet. */
+static uint32_t screen_seen[V3D_MAX_FILES];
+
 static void
 log_once (uint32_t bit, const char *text)
 {
@@ -384,6 +389,13 @@ show_requests (void)
   write_dec (st->sleeps_claimed);
   write0 ("; waits inside them (MWC serving) ended with EINTR: ");
   write_dec (st->nested_eintr);		/* (0.58) */
+  newline ();
+  write0 ("  RISC3D_Wait not done when asked: ");	/* (0.62) */
+  write_dec (st->risc3d_waits);
+  write0 (", timed out ");
+  write_dec (st->risc3d_wait_timeouts);
+  write0 ("; presents given -ESTALE (the screen changed): ");
+  write_dec (st->stale_presents);
   newline ();
   /* (0.59) */
   uint32_t pubs = 0;
@@ -746,7 +758,7 @@ register_risc3d (void)
   risc3d_register = n.r[0];
   /* flags: bit 0 a DRM device; (0.20) bit 3 answers reason 4, hardware */
   regs r = {{ 0, (unsigned) driver_entry, 0, (unsigned) "V3DRender (the Pi 4's GPU)",
-	      1 | 8 | 16 | 32 | 64 | 128 | 256, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6; (0.45) bit 6: 7; (0.51) bit 7: 8; (0.61) bit 8: 9-11 */
+	      1 | 8 | 16 | 32 | 64 | 128 | 256 | 512, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6; (0.45) bit 6: 7; (0.51) bit 7: 8; (0.61) bit 8: 9-11; (0.62) bit 9: 12-14 */
   log_once (1u << 0, "registering with RISC3D");
   registered = !swix_regs (risc3d_register, &r);
   log_once (1u << 1, registered ? "registered with RISC3D" : "RISC3D refused the registration");
@@ -791,6 +803,7 @@ file_open (unsigned *handle)
       if (!pi4_clock (&clock_before, 0) && !pi4_set_clock (0, &now))
 	clock_raised = 1;
     }
+  screen_seen[f] = 0;			/* (0.62) */
   *handle = (unsigned) f + 1;
   return 0;
 }
@@ -798,6 +811,8 @@ file_open (unsigned *handle)
 static void
 file_close (int f)
 {
+  if (f >= 0 && f < V3D_MAX_FILES)
+    screen_seen[f] = 0;			/* (0.62) */
   v3d_close (dev, f);
   for (int i = 0; i < V3D_MAX_FILES; i++)
     if (dev->files[i].used && !v3d_internal_file (dev, i))
@@ -1238,15 +1253,73 @@ counters (regs *r)
   return ERR (err_sync);
 }
 
+/* (0.62) RISC3D 0.17's fence: the present's last job, the queue in the
+   top 3 bits and its number's low 29 below. A present's last job is on
+   the render queue (1) or the cache clean (4), so it is never 0. */
+static uint32_t
+pack_fence (struct v3d_fence fc)
+{
+  return fc.q << 29 | (fc.seq & 0x1FFFFFFFu);
+}
+
+static uint32_t
+screen_sig (const struct v3d_screen *s)
+{
+  uint32_t h = 2166136261u;
+  uint32_t v[8] = { (uint32_t) s->fs_pa, (uint32_t) (s->fs_pa >> 32), s->off, s->stride,
+		    s->width, s->height, s->kind, s->rb_swap };
+  for (int i = 0; i < 8; i++)
+    h = (h ^ v[i]) * 16777619u;
+  return h ? h : 1;
+}
+
+/* (0.62) RISC3D_GPUCaps (reason 13): struct r3d_gpu_caps, whole words
+   only, never past the buffer. Needs no file and doesn't touch the GPU. */
+static uint32_t
+gpu_caps (uint32_t *buf, uint32_t size)
+{
+  const uint32_t caps[10] = {
+    40,					/* size */
+    0x7,				/* layouts: linear, UIF, UIF XOR */
+    0x1F,				/* formats: all five */
+    0x1E,				/* present flags: scale, bilinear, CPU_WROTE, FENCE */
+    1 | 1u << 16,			/* align_x 1, align_y 1 */
+    1,					/* src_rows */
+    1,					/* src_pitch_align */
+    4096,				/* page */
+    0x3E,				/* features: sync objects, FENCE + Wait,
+					   Import + Release, -ESTALE, -EBUSY */
+    DRM_RISCOS_PRESENT_MAX_RECTS,	/* max_rects */
+  };
+  uint32_t words = (size > sizeof caps ? (uint32_t) sizeof caps : size) / 4;
+  if (!buf)
+    words = 0;
+  for (uint32_t i = 0; i < words; i++)
+    buf[i] = caps[i];
+  if (words)
+    buf[0] = words * 4;
+  return words * 4;
+}
+
 /* (0.61) RISC3D 0.16's GPU calls, reasons 9-11 (flags bit 8): present,
    reserve and import, from RISC3D_Present/_Reserve/_Import in the
    program's own context. Each becomes the 'R' ioctl that does the same
    (4, 5, 2) through v3d_ioctl, so both routes run one piece of code and
    are counted alike. r1 = the file as V3DRender_Open gave it. The result
-   is an errno in r0, with V clear. */
+   is an errno in r0, with V clear.
+   (0.62) RISC3D 0.17's (flags bit 9): 12 wait, 13 caps, 14 release. */
 static int
 gpu_call (regs *r)
 {
+  if (r->r[0] == 13)			/* (0.62) caps: r1 file or 0 */
+    {
+      if (r->r[1] && !v3d_file_valid (dev, (int) r->r[1] - 1))
+	return -V3D_EINVAL;
+      uint32_t n = gpu_caps ((uint32_t *) r->r[2], r->r[3]);
+      r->r[2] = n;
+      r->r[3] = n;
+      return 0;
+    }
   int f = (int) r->r[1] - 1;
   if (!v3d_file_valid (dev, f))
     return -V3D_EINVAL;
@@ -1269,10 +1342,33 @@ gpu_call (regs *r)
 	  return -V3D_EINVAL;
 	for (uint32_t i = 0; i < 16 && i * 4 < size; i++)
 	  w[i] = blk[i];
-	/* word 15 (offset 60) is fence, an output for drivers without
-	   sync objects: V3DRender has them, so it stays 0 */
-	if (w[3] > 2 || (w[7] & ~7u) || w[14])
+	/* word 7: (0.62) 8 CPU_WROTE: V3DRender cleans a CPU-cached
+	   source at every submit anyway, so it changes nothing; 16 FENCE:
+	   the last job's fence into word 15 (offset 60) */
+	if (!w[1] && !w[10])
+	  w[2] = w[3] = w[4] = w[5] = w[6] = 0;	/* (0.62) a probe: only "this screen?" */
+	if (w[3] > 2 || (w[7] & ~31u) || w[14])
 	  return -V3D_EINVAL;
+	if (size >= 64)
+	  ((uint32_t *) blk)[15] = 0;	/* fence: none, unless asked for and work done */
+	/* (0.62) -ESTALE: a drawing present to a screen not the one this
+	   file last saw gives it once, noting the new one; a probe only
+	   notes it */
+	if (dev->present_screen)
+	  {
+	    struct v3d_screen sc;
+	    memset (&sc, 0, sizeof sc);
+	    if (!dev->present_screen (dev, &sc))
+	      {
+		uint32_t sig = screen_sig (&sc), was = screen_seen[f];
+		screen_seen[f] = sig;
+		if (w[10] && was && was != sig)
+		  {
+		    dev->stats.stale_presents++;
+		    return -V3D_ESTALE;
+		  }
+	      }
+	  }
 	struct drm_riscos_present a;
 	memset (&a, 0, sizeof a);
 	a.handle = w[1];
@@ -1291,10 +1387,43 @@ gpu_call (regs *r)
 	a.rects = w[11];
 	a.in_sync = w[12];
 	a.out_sync = w[13];
+	uint32_t jobs = dev->present.jobs;
 	int ret = v3d_ioctl (dev, f, DRM_IOCTL_RISCOS_PRESENT, &a);
-	if (size >= 64)
-	  ((uint32_t *) blk)[15] = 0;	/* fence: none (out_sync is signalled) */
+	if (size >= 64 && (w[7] & 16) && dev->present.jobs != jobs)
+	  ((uint32_t *) blk)[15] = pack_fence (dev->present.slot_fence[dev->present.slot]);
 	return ret;
+      }
+    case 12:				/* (0.62) wait: r2 fence, r3 timeout (cs; 0 polls, -1 for ever) */
+      {
+	uint32_t fw = r->r[2], q = fw >> 29;
+	if (!fw)
+	  return 0;
+	if (q >= V3D_NQ)
+	  return -V3D_EINVAL;
+	/* the job's whole number, from the queue's last finished one: the
+	   29 bits compared wrapping, as V3DRender's own waits */
+	uint32_t c = dev->completed[q];
+	int32_t d = (int32_t) ((c - (fw & 0x1FFFFFFFu)) << 3) >> 3;
+	struct v3d_fence fc = { q, c - (uint32_t) d };
+	if (d >= 0 || !fc.seq)		/* done: lost to a reset? */
+	  return fc.seq && dev->lost[q] == fc.seq ? -V3D_EIO : 0;
+	int32_t cs = (int32_t) r->r[3];
+	int64_t deadline = cs < 0 ? INT64_MAX : v3d_now_ns () + (int64_t) cs * 10000000;
+	dev->stats.risc3d_waits++;
+	int ret = v3d_wait_fences_carry_on (dev, f, &fc, 1, deadline);
+	if (ret == -V3D_ETIME)
+	  {
+	    dev->stats.risc3d_wait_timeouts++;
+	    return -V3D_ETIMEDOUT;
+	  }
+	return !ret && dev->lost[q] == fc.seq ? -V3D_EIO : ret;
+      }
+    case 14:				/* (0.62) release: r2 = RISC3D_Import's handle */
+      {
+	struct drm_gem_close a;
+	memset (&a, 0, sizeof a);
+	a.handle = r->r[2];
+	return v3d_ioctl (dev, f, DRM_IOCTL_GEM_CLOSE, &a);
       }
     case 10:				/* reserve */
       {
@@ -1369,6 +1498,9 @@ driver_call (regs *r)
     case 9:				/* (0.61) present (RISC3D 0.16, flags bit 8) */
     case 10:				/* (0.61) reserve */
     case 11:				/* (0.61) import */
+    case 12:				/* (0.62) wait (RISC3D 0.17, flags bit 9) */
+    case 13:				/* (0.62) caps */
+    case 14:				/* (0.62) release */
       r->r[0] = (unsigned) gpu_call (r);
       return 0;
     case 5:				/* (0.28) desktop 2D (RISC3D 0.10, flags bit 4) */
@@ -2255,6 +2387,8 @@ mod_command (int index, const char *tail, int argc)
 	      memset (dev->stats.req_wait_ns, 0, sizeof dev->stats.req_wait_ns);
 	      dev->stats.sleeps_asked = dev->stats.sleeps_claimed = 0;
 	      dev->stats.nested_eintr = 0;
+	      dev->stats.risc3d_waits = dev->stats.risc3d_wait_timeouts = 0;	/* (0.62) */
+	      dev->stats.stale_presents = 0;
 	      dev->stats.pub_held = dev->stats.pub_shared_invals = 0;	/* (0.59) */
 	      plat_irq_restore (st);
 	      requests_zero ();			/* (0.57) */

@@ -626,14 +626,14 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 61 and out[8] != 0, "version 0.61, statistics in r8")
+    check(out[0] == 62 and out[8] != 0, "version 0.62, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
     # RISC3D: registered as a DRM device; its calls open, describe, close
     d = m.risc3d
-    check(d is not None and d["flags"] == 505 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
+    check(d is not None and d["flags"] == 1017 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
           and "RISC3D_Register" in m.swi_lookups,
           "registered with RISC3D as a DRM device (%s)" % d)
     if d:
@@ -1043,6 +1043,13 @@ def main():
     check(not v and neg(o[0]) == -22, "(0.61) reason 10: an unknown flag, -EINVAL")
     o, v, _ = m.call(d["entry"], {0: 10, 1: f, 2: 0, 3: 0, 12: d["r12"]})
     check(not v and o[0] == 0, "(0.61) reason 10: 0 bytes withdraws")
+    # (0.62) reason 14: RISC3D_Release, GEM_CLOSE's code
+    o, v, _ = m.call(d["entry"], {0: 11, 1: f, 2: UMEM + 0x7000, 3: 0x1000, 4: 0, 12: d["r12"]})
+    hrel = o[1]
+    o, v, _ = m.call(d["entry"], {0: 14, 1: f, 2: hrel, 12: d["r12"]})
+    check(not v and o[0] == 0, "(0.62) reason 14 releases an import")
+    o, v, _ = m.call(d["entry"], {0: 14, 1: f, 2: hrel, 12: d["r12"]})
+    check(not v and neg(o[0]) == -22, "(0.62) reason 14: released already, -EINVAL")
     # (0.23) the OS moves one of the imported pages: no job starts between
     # Service_PagesUnsafe64 and Service_PagesSafe64, then the GPU's MMU
     # points at the page's new place. The 32-bit pair inside is ignored.
@@ -1770,14 +1777,58 @@ def test_031_present(data):
     check(present9(flags=1) == -95, "(0.61) reason 9: vsync, -EOPNOTSUPP")
     check(present9(layout=3) == -22, "(0.61) reason 9: a VC4 layout, -EINVAL")
     check(present9(flags=4) == -22, "(0.61) reason 9: bilinear without scale, -EINVAL")
-    check(present9(flags=8) == -22, "(0.61) reason 9: an unknown flag, -EINVAL")
+    check(present9(flags=32) == -22, "(0.62) reason 9: an unknown flag, -EINVAL")
+    n = len(m.started)
+    check(present9(flags=8) == 0 and m.word(BLK + 60) == 0
+          and len([s2 for s2 in m.started[n:] if s2[0] == "render"]) <= 1,
+          "(0.62) reason 9: CPU_WROTE taken, no fence unless asked")
+    # (0.62) FENCE: the last job's, queue (render, 1) in the top 3 bits
+    check(present9(flags=16) == 0, "(0.62) reason 9: FENCE drawn")
+    fence = m.word(BLK + 60)
+    check(fence >> 29 == 1 and fence & 0x1FFFFFFF, "(0.62) reason 9: fence &%08X, the render queue" % fence)
+    check(present9(flags=16, count=0) == 0 and m.word(BLK + 60) == 0, "(0.62) a probe's fence is 0")
+
+    def wait12(fw, cs, file=None):
+        o, v, _ = m.call(d["entry"], {0: 12, 1: f if file is None else file, 2: fw, 3: cs & 0xFFFFFFFF, 12: d["r12"]})
+        check(not v, "(0.62) reason 12 returns with V clear")
+        return o[0] - (1 << 32) if o[0] & 0x80000000 else o[0]
+    check(wait12(fence, 0) == -110, "(0.62) reason 12: not done yet, a poll gives -ETIMEDOUT")
+    check(wait12(0, 0) == 0, "(0.62) reason 12: fence 0 is done")
+    check(wait12(7 << 29 | 1, 0) == -22, "(0.62) reason 12: no such queue, -EINVAL")
+    check(wait12(fence, 0, file=99) == -22, "(0.62) reason 12: not a file, -EINVAL")
+    got = None
+    for _ in range(12):
+        m.finish(R["INT_FRDONE"])
+        got = wait12(fence, 0)
+        if got == 0:
+            break
+    check(got == 0, "(0.62) reason 12: done once its jobs finish")
+    check(wait12(fence, -1) == 0, "(0.62) reason 12: for ever, when done, returns at once")
+    # (0.62) reason 13: struct r3d_gpu_caps
+    CAPS = A + 0x600
+    m.uc.mem_write(CAPS, b"\xEE" * 48)
+    o, v, _ = m.call(d["entry"], {0: 13, 1: 0, 2: CAPS, 3: 48, 12: d["r12"]})
+    caps = struct.unpack("<10I", bytes(m.uc.mem_read(CAPS, 40)))
+    check(not v and o[0] == 0 and o[2] == 40 and caps == (40, 7, 0x1F, 0x1E, 0x10001, 1, 1, 4096, 0x3E, 256)
+          and m.word(CAPS + 40) == 0xEEEEEEEE, "(0.62) reason 13: the caps, no file needed: %s" % (caps,))
+    m.uc.mem_write(CAPS, b"\xEE" * 48)
+    o, v, _ = m.call(d["entry"], {0: 13, 1: f, 2: CAPS, 3: 14, 12: d["r12"]})
+    check(not v and o[0] == 0 and o[2] == 12 and m.word(CAPS) == 12 and m.word(CAPS + 12) == 0xEEEEEEEE,
+          "(0.62) reason 13: a 14-byte buffer gets 3 whole words")
+    # (0.62) -ESTALE: the VDU moves to the other bank
+    m.vdu[148] = 0xFE000000 + 7680 * 1080
+    check(present9() == -116, "(0.62) reason 9: the screen changed, -ESTALE")
+    check(present9() == 0, "(0.62) reason 9: once only, the next draws")
+    m.vdu[148] = 0xFE000000
+    check(present9(count=0, handle=0, layout=9) == 0, "(0.62) a probe ignores the layout, and isn't stale")
+    check(present9() == 0, "(0.62) after a probe noted the screen, drawing isn't stale")
     check(present9(pitch2=4) == -22, "(0.61) reason 9: pitch2 not 0, -EINVAL")
     check(present9(size=40) == -22, "(0.61) reason 9: too short, -EINVAL")
     check(present9(size=48, count=0) == 0, "(0.61) reason 9: 48 bytes is enough")
     check(present9(handle=77) == -2, "(0.61) reason 9: a bad handle, -ENOENT")
     m.output = ""
     mod.command("V3DRender")
-    check("Presents:              5 (" in m.output and "refused:" in m.output,
+    check("Presents:              9 (" in m.output and "refused:" in m.output,
           "(0.31) *V3DRender shows them:\n%s" % [l for l in m.output.splitlines() if "resent" in l or "refused" in l])
     # (0.42) *V3DRender presents: each asked for, oldest first
     m.output = ""
@@ -2513,7 +2564,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.61: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.62: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

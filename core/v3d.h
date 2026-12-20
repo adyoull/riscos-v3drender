@@ -226,6 +226,9 @@ struct v3d_stats
   uint32_t nested_eintr, pad5;
   uint32_t pub_held, pub_shared_invals;	/* (0.59) */
   uint32_t import_waits, import_wait_timeouts;	/* (0.60) */
+  /* (0.62) RISC3D 0.17: RISC3D_Wait calls that weren't done when made,
+     those that timed out, and drawing presents given -ESTALE */
+  uint32_t risc3d_waits, risc3d_wait_timeouts, stale_presents, pad6;
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -270,6 +273,7 @@ struct v3d_dev
   struct v3d_job *active[V3D_HW_QUEUES];
   struct v3d_job *head[V3D_NQ], *tail[V3D_NQ];	/* waiting, oldest first */
   volatile uint32_t completed[V3D_NQ];
+  uint32_t lost[V3D_NQ];		/* (0.62) the last job a reset lost, per queue */
   uint32_t emitted[V3D_NQ];
   struct v3d_job jobs[V3D_MAX_JOBS];
   struct v3d_job *free_jobs;
@@ -433,6 +437,8 @@ struct v3d_dev
 #define V3D_ENOTTY 25
 #define V3D_ETIME 62
 #define V3D_EOPNOTSUPP 95
+#define V3D_ETIMEDOUT 110		/* (0.62) RISC3D_Wait's */
+#define V3D_ESTALE 116			/* (0.62) RISC3D_Present: the screen changed */
 
 /* v3d_hw.c: the hardware (from Linux's v3d_drv.c, v3d_gem.c, v3d_mmu.c,
    v3d_irq.c and v3d_sched.c) */
@@ -491,6 +497,8 @@ int v3d_wait_fences (struct v3d_dev *v3d, const struct v3d_fence *f, int n,
 int v3d_wait_fences_file (struct v3d_dev *v3d, int file,
 			  const struct v3d_fence *f, int n, int all,
 			  int64_t deadline_ns, int *first);
+int v3d_wait_fences_carry_on (struct v3d_dev *v3d, int file,
+			      const struct v3d_fence *f, int n, int64_t deadline_ns);	/* (0.62) */
 int v3d_idle (struct v3d_dev *v3d);
 int v3d_bo_busy (struct v3d_dev *v3d, int bo);	/* (0.60) a job still uses it */
 void v3d_gpu_reset_now (struct v3d_dev *v3d);

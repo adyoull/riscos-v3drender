@@ -81,6 +81,8 @@ static void
 retire (struct v3d_dev *v3d, struct v3d_job *job)
 {
   v3d->completed[job->q] = job->seq;
+  if (job->failed)
+    v3d->lost[job->q] = job->seq;	/* (0.62) RISC3D_Wait's -EIO */
   if (v3d->pub)
     {
       /* (0.59) published at once, unless cache work must come first
@@ -578,16 +580,18 @@ fences_done (struct v3d_dev *v3d, const struct v3d_fence *f, int n, int all,
   return all ? done == n : (done > 0 || n == 0);
 }
 
-int
-v3d_wait_fences_file (struct v3d_dev *v3d, int file,
-		      const struct v3d_fence *f, int n, int all,
-		      int64_t deadline_ns, int *first)
+/* (0.62) carry_on: a claimed UpCall never ends the wait with EINTR (as
+   with sleep off): RISC3D_Wait's rule, where the caller sees only done,
+   timed out or a real error */
+static int
+wait_fences (struct v3d_dev *v3d, int file, const struct v3d_fence *f, int n,
+	     int all, int64_t deadline_ns, int *first, int carry_on)
 {
   /* (0.56) every wait a program asked for makes the UpCall, marked as
      V3DRender's, so MWC can serve forwarded SWIs inside it; `sleep`
      says only whether a claim ends the request with EINTR */
   int may_sleep = file >= 0 && file < V3D_MAX_FILES;
-  int ends = v3d->sleep_on;
+  int ends = v3d->sleep_on && !carry_on;
   int slot = may_sleep ? sleep_slot (v3d, file) : 0;
   for (;;)
     {
@@ -651,6 +655,21 @@ v3d_wait_fences_file (struct v3d_dev *v3d, int file,
       plat_wait ();
       v3d->wait_ns += plat_time_ns () - t;
     }
+}
+
+int
+v3d_wait_fences_file (struct v3d_dev *v3d, int file,
+		      const struct v3d_fence *f, int n, int all,
+		      int64_t deadline_ns, int *first)
+{
+  return wait_fences (v3d, file, f, n, all, deadline_ns, first, 0);
+}
+
+int
+v3d_wait_fences_carry_on (struct v3d_dev *v3d, int file,
+			  const struct v3d_fence *f, int n, int64_t deadline_ns)
+{
+  return wait_fences (v3d, file, f, n, 1, deadline_ns, 0, 1);
 }
 
 int

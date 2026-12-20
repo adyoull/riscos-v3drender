@@ -371,6 +371,44 @@ With `*V3DRender sleep on` or RISC3D reason 8 key `sleep` = 1 (0.53; off by defa
 - **(0.58) A wait inside another's UpCall:** if MWC (or anything) makes a V3DRender wait on the same file while a wait of that file is inside its UpCall 6, and the work isn't done, it ends at once with EINTR, so it can't hold the outer wait. libdrm asks again.
 - **Never sleep:** V3DRender's own waits (PRESENT's slots, job slots, closing, the desktop's 2D). They are mid-operation.
 
+## RISC3D reasons 12–14: wait, caps and release; present's new flags (0.62, RISC3D 0.17)
+
+RISC3D 0.17 (`2026-12-20-risc3d-0.17-unified-spec.md`) adds `RISC3D_Wait` (&5AF8D), `RISC3D_GPUCaps` (&5AF8E) and `RISC3D_Release` (&5AF8F), so a program presents, waits and frees memory through RISC3D alone. V3DRender registers with flags bit 9 (flags 1017). As for 9–11, r1 is the file, and the result is 0 or a negative Linux errno in r0, with V clear.
+
+| r0 | Reason | In | Out |
+|---|---|---|---|
+| 12 | wait | r2 = fence (from a present), r3 = timeout in cs (0 polls, -1 for ever) | r0: 0, -ETIMEDOUT (110), -EIO (a reset lost the job), -EINVAL (no such queue, not a file) |
+| 13 | caps | r1 = file or 0, r2 → buffer, r3 = size | r0 = 0; r2 (and r3) = bytes filled |
+| 14 | release | r2 = a handle from reason 11 | r0: 0, or -EINVAL (no such handle) |
+
+- **The fence** (present word 15, with flag 16): the present's last job, `queue << 29 | (job number & 0x1FFFFFFF)`. The queue is render (1) or the cache clean (4), so a fence is never 0. 0 means nothing was drawn (a probe, or every rectangle clipped away).
+  - Reason 12 compares the 29 bits wrapping against the queue's last finished job, as V3DRender's own waits do.
+  - It waits as `SYNCOBJ_WAIT` does, with the same OS_UpCall 6 marking. A claimed UpCall doesn't end it with EINTR: it carries on until done or the timeout.
+  - The one exception is a wait made inside another wait's UpCall 6 (MWC serving a forwarded SWI there). It can't block without risking a deadlock, so it gives -EINTR (4) at once, as since 0.58; the caller asks again.
+  - A GPU reset completes a lost job's fence, so a wait never hangs. If the fence's own job was lost (the last one lost on its queue), the wait gives -EIO (5).
+- **Present word 7, flags:** 1 vsync (-EOPNOTSUPP), 2 scale, 4 bilinear, 8 `CPU_WROTE`, 16 `FENCE`.
+  - `CPU_WROTE` is accepted and changes nothing: V3DRender cleans a CPU-cached source at every submit, flag or not.
+- **A probe** (`handle` 0 and `rect_count` 0) ignores format, layout, pitch and size.
+- **-ESTALE (116):** each file remembers the screen it last presented to or probed: the framestore's physical address, the bank, the size, the pixel format and the line length.
+  - A drawing present (`rect_count` > 0) to another screen gives -ESTALE once and notes the new one, so the next present draws.
+  - A probe only notes it. `*V3DRender requests` counts both stale presents and waits.
+- **Reason 13's `struct r3d_gpu_caps`** (40 bytes, whole words only, never past the buffer; no file needed, and the GPU isn't touched):
+
+| Offset | Field | V3DRender |
+|---|---|---|
+| 0 | size | 40 (or the whole words that fit) |
+| 4 | layouts | 0x7: linear, UIF, UIF XOR |
+| 8 | formats | 0x1F: all five |
+| 12 | present_flags | 0x1E: scale, bilinear, CPU_WROTE, FENCE |
+| 16 | align_x, align_y | 1, 1 |
+| 20 | src_rows | 1 |
+| 24 | src_pitch_align | 1 |
+| 28 | page | 4096 |
+| 32 | features | 0x3E: sync objects, FENCE + Wait, Import + Release, -ESTALE, -EBUSY |
+| 36 | max_rects | 256 |
+
+- Reason 14 is `GEM_CLOSE`: it waits for jobs still using the memory first (0.60).
+
 ## RISC3D reasons 9–11: present, reserve and import (0.61, RISC3D 0.16)
 
 RISC3D 0.16's `RISC3D_Present` (&5AF8A), `RISC3D_Reserve` (&5AF8B) and `RISC3D_Import` (&5AF8C) call the driver behind a program's RISC3D context with these reasons. V3DRender registers with flags bit 8 (flags 505). Each reason runs the same code as the 'R' ioctl beside it, in the program's own context. r1 is the file as V3DRender_Open gave it. The result is a negative errno (or 0) in r0, with V clear.
@@ -387,13 +425,13 @@ RISC3D 0.16's `RISC3D_Present` (&5AF8A), `RISC3D_Reserve` (&5AF8B) and `RISC3D_I
   - 3 `layout`: 0 linear, 1 UIF, 2 UIF XOR (the 'R' 4 flags `SRC_UIF` and `SRC_UIF_XOR`).
   - 4 `pitch`: bytes a row (linear), or the padded height in pixels (UIF).
   - 5–6 the source's `width` and `height`.
-  - 7 `flags`: 1 vsync, 2 scale, 4 bilinear.
+  - 7 `flags`: 1 vsync, 2 scale, 4 bilinear; (0.62) 8 CPU_WROTE, 16 FENCE.
   - 8–9 the scaled size.
   - 10 `rect_count`, 11 `rects`.
   - 12 `in_sync`, 13 `out_sync`.
   - 14 `pitch2`: must be 0.
-  - 15 `fence`: an output for drivers without sync objects; V3DRender writes 0 there, if `size` covers it, and signals `out_sync`.
-- **-EINVAL:** a layout above 2, flags other than 1/2/4, `pitch2` not 0, `size` below 48, an unknown format, bilinear without scale, scale from a linear source, more than 256 rectangles, a file that isn't one.
+  - 15 `fence`: an output. V3DRender writes 0 there, if `size` covers it, unless flag 16 asks for one (0.62); it always signals `out_sync`.
+- **-EINVAL:** a layout above 2, flags other than 1/2/4 (1–16 from 0.62), `pitch2` not 0, `size` below 48, an unknown format, bilinear without scale, scale from a linear source, more than 256 rectangles, a file that isn't one.
 - **-EOPNOTSUPP:** vsync. **-EBUSY:** the CPU caches the screen just now.
 - `out_sync`'s queue is the same as for 'R' 4: render (unscaled, drawn scale) or the cache clean (scaled by compute).
 

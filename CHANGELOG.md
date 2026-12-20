@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.62: RISC3D 0.17's wait, caps and release (reasons 12–14); the present's fence, CPU_WROTE and -ESTALE (20 December 2026)
+
+- **Why:** Strada asked RISC3D to take over the per-driver work of presenting (`2026-12-20-strada-to-risc3d-present-per-driver-fixes.md`), so a program presents, waits and frees memory through RISC3D alone, never knowing which GPU it's on. RISC3D settled 0.17 with Strada, riscos-mesa, V3DRender, EtnaRender and PanRender (`2026-12-20-risc3d-0.17-unified-spec.md`), and asked for 0.62.
+- **0.62:**
+  - Registers with flags 1017 (bit 9 added). RISC3D 0.16 and older keep bits 0–8, so nothing changes with them.
+  - **Reason 9 (present)** takes flags 8 and 16:
+    - **`CPU_WROTE` (8)** is accepted and changes nothing. V3DRender cleans a CPU-cached source at every submit, flag or not, as programs written to 0.16 rely on.
+    - **`FENCE` (16)** writes the present's last job into word 15: the queue (render 1, or the cache clean 4) in the top 3 bits, the job number's low 29 below. It's never 0 for drawn work; 0 means nothing was drawn.
+    - **A probe** (`handle` 0, `rect_count` 0) ignores format, layout, pitch and size.
+    - **-ESTALE (116):** each file remembers the screen it last presented to or probed (framestore address, bank, size, pixel format, line length). A drawing present to another screen gives -ESTALE once and notes it; a probe only notes it.
+  - **Reason 12 (wait):** r2 = fence, r3 = timeout in cs (0 polls, -1 for ever). It gives 0, -ETIMEDOUT (110), -EIO (5) if a reset lost the fence's job, or -EINVAL (no such queue, not a file).
+    - It waits as `SYNCOBJ_WAIT` does, with the same OS_UpCall 6 marking. A claimed UpCall doesn't end it with EINTR: it carries on (a new `v3d_wait_fences_carry_on` in the core).
+    - Only a wait made inside another wait's UpCall 6 still gives -EINTR at once, as since 0.58, since blocking there could deadlock.
+  - **Reason 13 (caps):** `struct r3d_gpu_caps`, 40 bytes, whole words only, no file needed: layouts 0x7, formats 0x1F, present flags 0x1E, align 1×1, src_rows 1, pitch align 1, page 4096, features 0x3E, max_rects 256.
+  - **Reason 14 (release):** `GEM_CLOSE` of a reason 11 handle, which waits for jobs still using the memory (0.60).
+  - The core notes the last job a reset lost on each queue (`lost[]`), for reason 12's -EIO.
+  - `*V3DRender requests` adds "RISC3D_Wait not done when asked: N, timed out N; presents given -ESTALE: N" (zeroed by `*V3DRender requests z`).
+- **Tests:** emulator checks for:
+  - flags 1017;
+  - reason 9's `CPU_WROTE` (drawn, no fence), `FENCE` (queue 1 in the top bits, a probe's fence 0) and unknown flag 32;
+  - reason 12: a poll before the jobs finish gives -ETIMEDOUT, then 0 once they do; fence 0; no such queue; not a file; for ever when done;
+  - reason 13: the caps with no file, and a 14-byte buffer getting 3 whole words;
+  - -ESTALE once after the VDU moves bank, then drawing, a probe ignoring the layout, no stale after a probe;
+  - reason 14: release, then a second release is -EINVAL.
+  
+  Totals: host 5,802, emulator 585,189, all passed. check-pic: 465 GOT entries, 462 moved. Module md5 012ea57a7a4c10f1e193ad38a7c0b344. Kit 64 (md5 5af05d4a19504cfd8954f94ab99f85d8): kit 63's tests, loading 0.62.
+- **Pi** (this module from `$.Test.V62`):
+  - **Kit 64's V3DCheck and V3DJob,** in a TaskWindow with RISC3D 0.16 installed: all passed, with 0 MMU errors, timeouts or resets.
+  - **RISC3D's test build of 0.17 (`RISC3D/test-0.17`) and its `gputest`:**
+    - every call answered as specified: a probe with every source field 0 gives 0;
+    - caps 40 bytes (layouts &7, formats &1F, flags &1E, 1×1, features &3E, max_rects 256), the same with no context, and 8 bytes into a 10-byte buffer;
+    - wait on fence 0 gives 0, and on a bad context -9; releasing a handle that isn't one gives -22.
+  - **`gputest draw`:** imported a 64×64 cached buffer, then presented it three times with CPU_WROTE | FENCE. The fences were on the render queue (&2000000D–F) and each wait gave 0. The buffer was on the screen. Release gave 0, and releasing again gave -22.
+  - **`*V3DRender requests`:** 4 RISC3D_Wait calls weren't done when made, and their UpCalls were claimed 4 times. They carried on to 0, with none timed out.
+  - **Afterwards:** RISC3D 0.16 and the GPU folder's V3DRender were loaded again, with 2D on.
+  - **Not tried on the Pi:** -ESTALE, which needs a mode change, and -EIO, which needs a reset.
+
 ## 0.61: RISC3D 0.16's present, reserve and import calls (reasons 9–11) (13 December 2026)
 
 - **Why:** RISC3D moves the RISC OS extras out of each driver's 'R' ioctls into RISC3D SWIs that drivers answer: `RISC3D_Present`, `RISC3D_Reserve` and `RISC3D_Import`, with reasons 9–11 and flags bit 8. EtnaRender, VC4Render and V3DRender agreed the shape (`RISC3D/V3DRender/handoffs/2026-12-13-risc3d-gpu-calls-settled-fence-word-make-0.61.md`), and RISC3D asked for 0.61 to build 0.16 against.
