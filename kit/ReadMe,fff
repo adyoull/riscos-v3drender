@@ -1,3 +1,13 @@
+V3DRender 0.64: kit 66
+======================
+Kit 65's tests, loading 0.64, and two more:
+- YUV: YUVTest, NV12 frames presented through RISC3D (the TFU converts
+  them), checked pixel by pixel on a 32 bpp screen for BT.601 and BT.709
+  video range and BT.601 full range, the refusals, a scaled present, an
+  odd size, and the time a 1920x1080 frame takes. Needs RISC3D 0.17.
+- TFUProbe [first [last]] [-f f1 f2] [-s] [-o file]: tries the TFU's
+  input types on a test image (how 0.64's were found).
+
 V3DRender 0.63: kit 65
 ======================
 Same tests as kit 64; Check, Scale and BOFrag load 0.63.

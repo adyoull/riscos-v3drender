@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 63		/* 0.63 */
+#define VERSION 64		/* 0.64 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -97,6 +97,9 @@ static uint32_t logged_once;
    -ESTALE): the framestore, its bank, size, format and line length.
    0: none yet. */
 static uint32_t screen_seen[V3D_MAX_FILES];
+/* (0.64) each file's YUV scratch BO (its handle) and size */
+static uint32_t yuv_scratch[V3D_MAX_FILES];	/* the scratch BO's handle in the file */
+static uint32_t yuv_scratch_bytes[V3D_MAX_FILES];
 
 static void
 log_once (uint32_t bit, const char *text)
@@ -810,6 +813,7 @@ file_open (unsigned *handle)
 	clock_raised = 1;
     }
   screen_seen[f] = 0;			/* (0.62) */
+  yuv_scratch[f] = yuv_scratch_bytes[f] = 0;	/* (0.64) */
   *handle = (unsigned) f + 1;
   return 0;
 }
@@ -818,7 +822,10 @@ static void
 file_close (int f)
 {
   if (f >= 0 && f < V3D_MAX_FILES)
-    screen_seen[f] = 0;			/* (0.62) */
+    {
+      screen_seen[f] = 0;		/* (0.62) */
+      yuv_scratch[f] = yuv_scratch_bytes[f] = 0;	/* (0.64) freed with the file's BOs */
+    }
   v3d_close (dev, f);
   for (int i = 0; i < V3D_MAX_FILES; i++)
     if (dev->files[i].used && !v3d_internal_file (dev, i))
@@ -1279,6 +1286,124 @@ screen_sig (const struct v3d_screen *s)
   return h ? h : 1;
 }
 
+/* (0.64) YUV presents (RISC3D's YUV design, 21 Dec): the TFU converts
+   the decoder's planes to RGBA8888 in a UIF scratch buffer of the
+   file's, then the ordinary UIF present (copy, or the compute scaler)
+   shows it. The present's jobs follow the TFU job through the scratch
+   buffer (implicit dependencies), so nothing waits on the CPU.
+   The TFU's YUV input types aren't published; TFUProbe found them on the
+   Pi (21 Dec 2026), every pixel checked: input format 3 is two planes (Y,
+   then interleaved CbCr: NV12); type 40 converts BT.601 video range, 39
+   BT.709 video range, 41 BT.601 full range. No format or type read three
+   planes (I420), and none BT.709 full range: those are refused. */
+#define FOURCC_YU12 0x32315559u		/* I420: Y, then U and V planes */
+#define FOURCC_NV12 0x3231564Eu		/* Y, then interleaved U and V */
+#define TFU_ICFG_2PLANE 3u		/* the input format: Y, then CbCr */
+#define TFU_TTYPE_601 40u		/* BT.601, video range (16-235) */
+#define TFU_TTYPE_709 39u		/* BT.709, video range */
+#define TFU_TTYPE_601_FULL 41u		/* BT.601, full range (JPEG's) */
+#define TFU_IOA_UIF 6u			/* the TFU's output: UIF, no XOR */
+
+
+static int
+yuv_bo (int f, uint32_t h, uint32_t *gpu, uint64_t *bytes)
+{
+  struct v3d_file *fl = &dev->files[f];
+  if (!h || h >= fl->nhandles || !fl->handles[h])
+    return -V3D_EINVAL;
+  struct v3d_bo *b = &dev->bos[fl->handles[h]];
+  *gpu = b->first * V3D_PAGE;
+  *bytes = (uint64_t) b->npages * V3D_PAGE;
+  return 0;
+}
+
+/* w: the block's 18 words (checked: size >= 72, format YU12 or NV12) */
+static int
+yuv_present (int f, uint32_t *w, uint32_t *blk)
+{
+  int nv12 = w[2] == FOURCC_NV12;
+  uint32_t width = w[5], height = w[6], pitch = w[4];
+  uint32_t cpitch = nv12 ? pitch : pitch / 2;
+  if (!nv12 || w[3] != 0)		/* NV12 in linear planes only (SAND: later) */
+    return -V3D_EINVAL;
+  uint32_t ttype = (w[7] & 128) ? TFU_TTYPE_601_FULL : (w[7] & 64) ? TFU_TTYPE_709 : TFU_TTYPE_601;
+  if ((w[7] & (64 | 128)) == (64 | 128))
+    return -V3D_EOPNOTSUPP;		/* BT.709 full range: no type for it */
+  if (!width || !height || width > 4096 || height > 4096 || pitch < width || (pitch & 1)
+      || (w[14] && w[14] != cpitch) || (nv12 && w[17]))
+    return -V3D_EINVAL;
+  uint32_t ch = (height + 1) / 2;
+  uint32_t src_gpu;
+  uint64_t bytes;
+  int e = yuv_bo (f, w[1], &src_gpu, &bytes);
+  if (e)
+    return e;
+  if ((uint64_t) pitch * height > bytes
+      || (uint64_t) w[16] + (uint64_t) cpitch * ch > bytes
+      || (!nv12 && (uint64_t) w[17] + (uint64_t) cpitch * ch > bytes)
+      || (w[16] & 15) || (w[17] & 15) || (src_gpu & 15))
+    return -V3D_EINVAL;
+  if (!w[10])
+    return 0;				/* a check of the source: done */
+  /* the scratch: RGBA8888, UIF without XOR, padded to UIF columns */
+  uint32_t ph = (height + 7) & ~7u, need = ((width + 31) & ~31u) * ph * 4;
+  if (yuv_scratch_bytes[f] < need)
+    {
+      if (yuv_scratch[f])
+	{
+	  struct drm_gem_close c = { .handle = yuv_scratch[f] };
+	  v3d_ioctl (dev, f, DRM_IOCTL_GEM_CLOSE, &c);
+	  yuv_scratch[f] = yuv_scratch_bytes[f] = 0;
+	}
+      struct drm_v3d_create_bo c;
+      memset (&c, 0, sizeof c);
+      c.size = need;
+      e = v3d_ioctl (dev, f, DRM_IOCTL_V3D_CREATE_BO, &c);
+      if (e)
+	return e;
+      yuv_scratch[f] = c.handle;
+      yuv_scratch_bytes[f] = need;
+    }
+  uint32_t scr_gpu;
+  uint64_t scr_bytes;
+  e = yuv_bo (f, yuv_scratch[f], &scr_gpu, &scr_bytes);
+  if (e)
+    return e;
+  struct drm_v3d_submit_tfu t;
+  memset (&t, 0, sizeof t);
+  t.icfg = (TFU_ICFG_2PLANE << 18) | (ttype << 9);
+  t.iia = src_gpu;
+  t.iis = pitch;
+  t.ica = src_gpu + w[16];
+  t.iua = 0;
+  t.ioa = scr_gpu | (TFU_IOA_UIF << 3);
+  t.ios = (height << 16) | width;
+  t.bo_handles[0] = yuv_scratch[f];
+  t.bo_handles[1] = w[1];
+  t.in_sync = w[12];			/* (or IN_FENCE, through dev->in_fence) */
+  e = v3d_ioctl (dev, f, DRM_IOCTL_V3D_SUBMIT_TFU, &t);
+  if (e)
+    return e;
+  dev->stats.yuv_presents++;
+  struct drm_riscos_present a;
+  memset (&a, 0, sizeof a);
+  a.handle = yuv_scratch[f];
+  a.format = DRM_FORMAT_XBGR8888;	/* R, G, B, A bytes */
+  a.flags = DRM_RISCOS_PRESENT_SRC_UIF
+    | (w[7] & 2 ? DRM_RISCOS_PRESENT_SCALE : 0)
+    | (w[7] & 4 ? DRM_RISCOS_PRESENT_LINEAR : 0);
+  a.uif_height_or_stride = ph;
+  a.width = width;
+  a.height = height;
+  a.scaled_width = w[8];
+  a.scaled_height = w[9];
+  a.rect_count = w[10];
+  a.rects = w[11];
+  a.out_sync = w[13];
+  (void) blk;
+  return v3d_ioctl (dev, f, DRM_IOCTL_RISCOS_PRESENT, &a);
+}
+
 /* (0.63) a fence word back to the job it names: its queue's whole
    number, from the last finished one (29 bits compared wrapping).
    Fences are GPU-wide: the job numbers are the GPU's, not a file's.
@@ -1314,9 +1439,10 @@ gpu_caps (uint32_t *buf, uint32_t size)
   const uint32_t caps[10] = {
     40,					/* size */
     0x7,				/* layouts: linear, UIF, UIF XOR */
-    0x1F,				/* formats: all five */
-    0x3E,				/* present flags: scale, bilinear, CPU_WROTE, FENCE,
-					   (0.63) IN_FENCE */
+    0x5F,				/* formats: all five; (0.64) bit 6 NV12 */
+    0xFE,				/* present flags: scale, bilinear, CPU_WROTE, FENCE,
+					   (0.63) IN_FENCE; (0.64) BT709, FULL_RANGE
+					   (NV12; not both) */
     1 | 1u << 16,			/* align_x 1, align_y 1 */
     1,					/* src_rows */
     1,					/* src_pitch_align */
@@ -1372,18 +1498,22 @@ gpu_call (regs *r)
 	const uint32_t *blk = (const uint32_t *) r->r[2];
 	if (!blk)
 	  return -V3D_EINVAL;
-	uint32_t w[16] = { 0 };
+	uint32_t w[18] = { 0 };
 	uint32_t size = blk[0];
 	if (size < 48)			/* up to out_sync */
 	  return -V3D_EINVAL;
-	for (uint32_t i = 0; i < 16 && i * 4 < size; i++)
+	for (uint32_t i = 0; i < 18 && i * 4 < size; i++)
 	  w[i] = blk[i];
+	/* (0.64) a YUV source: 72 bytes, the chroma planes in words 16, 17 */
+	int yuv = w[1] && (w[2] == FOURCC_YU12 || w[2] == FOURCC_NV12);
+	if (yuv && size < 72)
+	  return -V3D_EINVAL;
 	/* word 7: (0.62) 8 CPU_WROTE: V3DRender cleans a CPU-cached
 	   source at every submit anyway, so it changes nothing; 16 FENCE:
 	   the last job's fence into word 15 (offset 60) */
 	if (!w[1] && !w[10])
 	  w[2] = w[3] = w[4] = w[5] = w[6] = 0;	/* (0.62) a probe: only "this screen?" */
-	if (w[3] > 2 || (w[7] & ~63u) || w[14])
+	if (w[3] > 2 || (w[7] & ~(yuv ? 255u : 63u)) || (w[14] && !yuv))
 	  return -V3D_EINVAL;
 	/* (0.63) 32 IN_FENCE: in_sync is a fence (any file's): every job of
 	   this present waits for it on the GPU, in queue order. A fence a
@@ -1415,6 +1545,16 @@ gpu_call (regs *r)
 		    return -V3D_ESTALE;
 		  }
 	      }
+	  }
+	if (yuv)
+	  {
+	    uint32_t jobs = dev->present.jobs;
+	    dev->in_fence = in_fence;
+	    int ret = yuv_present (f, w, (uint32_t *) blk);
+	    dev->in_fence.seq = 0;
+	    if (size >= 64 && (w[7] & 16) && dev->present.jobs != jobs)
+	      ((uint32_t *) blk)[15] = pack_fence (dev->present.slot_fence[dev->present.slot]);
+	    return ret;
 	  }
 	struct drm_riscos_present a;
 	memset (&a, 0, sizeof a);
@@ -1482,10 +1622,10 @@ gpu_call (regs *r)
 	if (!n)
 	  return 0;
 	if (p + n < p)
-	  return -V3D_EINVAL;
+	  return -V3D_EFAULT;		/* (0.64) -EFAULT, as RISC3D's spec */
 	for (uintptr_t pg = p & ~4095u; pg < p + n && pg >= (p & ~4095u); pg += 4096)
 	  if (!plat_virt_pa (pg))
-	    return -V3D_EINVAL;
+	    return -V3D_EFAULT;
 	dev->stats.cpu_reads++;
 	dev->stats.cpu_read_kb += (n + 1023) >> 10;
 	plat_cache_inval_shared ((const void *) p, n);

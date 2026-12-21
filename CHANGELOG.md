@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.64: YUV presents (NV12, converted by the TFU); CPURead's -EFAULT (21 December 2026)
+
+- **Why:** RISC3D's YUV video design (`2026-12-21-risc3d-yuv-video-gpu-design-proposal.md`, agreed with EtnaRender, riscos-mesa and V3DRender, with the last points in `…-yuv-design-last-points.md`): a present whose source is a decoder's YUV frame, converted and shown on the GPU. The owner said go on 21 Dec.
+- **The TFU's YUV registers aren't published.** Linux and Mesa only pass ICFG and the coefficient registers through. A new kit tool, TFUProbe, tried the input types and formats on the Pi against a test image of known colours, checking every pixel. Results:
+  - **ICFG input format 3:** two planes (Y, then interleaved CbCr: NV12).
+  - **Type 40:** BT.601 video range. **Type 39:** BT.709 video range. **Type 41:** BT.601 full range.
+  - **Types 39 and 40 with format 0 (raster)** convert, but take the chroma from the Y plane.
+  - **No format or type reads three planes (I420),** and none converts BT.709 full range.
+  - **Side effect:** some of the formats tried read past the test buffer: 63 GPU MMU errors, all recovered, with no timeouts or resets.
+- **0.64:**
+  - **Reason 9 takes NV12** (`'NV12'`) with a 72-byte block. Word 16 is the CbCr plane's offset, word 17 is 0. `pitch` covers both planes.
+    - The TFU converts the frame into a UIF RGBA8888 scratch buffer of the file's, kept and grown as needed and freed with the file.
+    - The ordinary UIF present then copies or scales it. Its jobs follow the TFU job through the scratch buffer (implicit dependencies), so the CPU doesn't wait.
+    - Flags 64 (BT.709) and 128 (full range) pick the type; both together give -EOPNOTSUPP.
+    - Fence, IN_FENCE (the TFU job takes it too), sync objects, the probe and -ESTALE work as for RGB.
+  - **Refused with -EINVAL:** I420 (`'YU12'`); a block under 72 bytes; a tiled layout; an odd pitch or one below the width; a plane outside the buffer or not 16-byte aligned; a size of 0 or over 4096.
+  - **Caps:** formats 0x5F (bit 6, NV12); present_flags 0xFE.
+  - **Reason 15 (CPURead)** gives -EFAULT (-14) for a range that isn't mapped, or wraps, as RISC3D's spec says (0.63 gave -EINVAL).
+  - The statistics count YUV presents.
+- **Kit 66:**
+  - kit 65's tests, loading 0.64;
+  - **YUV:** YUVTest, NV12 through RISC3D_Present on the screen;
+  - **TFUProbe.**
+  - build.sh builds both new programs.
+- **Tests:**
+  - **New emulator checks:**
+    - the TFU job's ICFG for each colour flag (format 3, types 40/39/41), its CbCr address and size;
+    - BT.709 full range -EOPNOTSUPP;
+    - I420, a 64-byte block, a plane outside, an odd pitch, a tiled layout, a misaligned plane: all -EINVAL;
+    - a check with no rectangles submits no TFU job;
+    - the caps;
+    - CPURead's -EFAULT.
+  - **Totals:** host 5,802, emulator 588,066, all passed. check-pic: 470 GOT entries, 467 moved. Module md5 8ee41bad8658780a51101dc5178e6fce. Kit 66 md5 cc73a19941f92053dbf1b58e9030b4f1.
+- **Pi 4**, with RISC3D 0.17 (release 0.46) installed, and this module loaded from `$.Test.V64`. YUVTest passed every check:
+  - **Caps:** formats &5F, present flags &FE.
+  - **A 1920×1080 NV12 frame,** imported from the program's memory: 320×180 rectangles of it, for BT.601 video, BT.709 video and BT.601 full range, were each within 1 of the CPU's conversion on all 57,600 pixels.
+  - **The refusals:** I420 -22, BT.709 full -95, a 64-byte block -22, a plane outside -22; a check gave 0.
+  - **Others:** scaled 1920×1080 → 640×360 bilinear: 0. A 321×181 frame: 0.
+  - **Speed:** 30 whole 1080p frames, each waited for, took 19 cs, **6 ms a frame**.
+  - **GPU errors:** 0 MMU errors, timeouts and resets.
+  - **Afterwards:** the installed 0.62 was loaded back from `!RISC3D.GPU`, with 2D on.
+- **Not yet:**
+  - the convert (reason 16, RISC3D 0.19);
+  - SAND (layout 10), when ReelHWAccel says its frames use it;
+  - BT.709 full range through the coefficient registers.
+
 ## 0.63: IN_FENCE, RISC3D_CPURead (reason 15), and RISC3D_Wait invalidating as every wait does (20 December 2026)
 
 - **Why:** Strada asked to present a frame that Mesa's render is still drawing without waiting for it on the CPU. RISC3D settled how (`2026-12-20-risc3d-in-fence-settled-cpuread-0.18.md`):

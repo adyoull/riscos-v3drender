@@ -626,7 +626,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 63 and out[8] != 0, "version 0.63, statistics in r8")
+    check(out[0] == 64 and out[8] != 0, "version 0.64, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -1829,19 +1829,57 @@ def test_031_present(data):
     m.user_mem = um = (0x49000000, 0x10000)
     check(cpuread(um[0] + 100, 9000) == 0, "(0.63) reason 15: a mapped range is invalidated")
     check(cpuread(um[0], 0) == 0, "(0.63) reason 15: 0 bytes")
-    check(cpuread(um[0] + um[1] - 4096, 8192) == -22, "(0.63) reason 15: running off the mapped memory, -EINVAL")
-    check(cpuread(0xFFFFF000, 0x2000) == -22, "(0.63) reason 15: wrapping, -EINVAL")
+    check(cpuread(um[0] + um[1] - 4096, 8192) == -14, "(0.64) reason 15: running off the mapped memory, -EFAULT")
+    check(cpuread(0xFFFFF000, 0x2000) == -14, "(0.64) reason 15: wrapping, -EFAULT")
     # (0.62) reason 13: struct r3d_gpu_caps
     CAPS = A + 0x600
     m.uc.mem_write(CAPS, b"\xEE" * 48)
     o, v, _ = m.call(d["entry"], {0: 13, 1: 0, 2: CAPS, 3: 48, 12: d["r12"]})
     caps = struct.unpack("<10I", bytes(m.uc.mem_read(CAPS, 40)))
-    check(not v and o[0] == 0 and o[2] == 40 and caps == (40, 7, 0x1F, 0x3E, 0x10001, 1, 1, 4096, 0x1BE, 256)
+    check(not v and o[0] == 0 and o[2] == 40 and caps == (40, 7, 0x5F, 0xFE, 0x10001, 1, 1, 4096, 0x1BE, 256)
           and m.word(CAPS + 40) == 0xEEEEEEEE, "(0.62) reason 13: the caps, no file needed: %s" % (caps,))
     m.uc.mem_write(CAPS, b"\xEE" * 48)
     o, v, _ = m.call(d["entry"], {0: 13, 1: f, 2: CAPS, 3: 14, 12: d["r12"]})
     check(not v and o[0] == 0 and o[2] == 12 and m.word(CAPS) == 12 and m.word(CAPS + 12) == 0xEEEEEEEE,
           "(0.62) reason 13: a 14-byte buffer gets 3 whole words")
+    # (0.64) YUV presents: NV12 through the TFU (input format 3; types 40,
+    # 39, 41 by the colour flags), then the UIF present of the scratch
+    def yuv9(fmt=0x3231564E, flags=0, count=2, pitch=640, size=72, uv=640 * 480, w=640, hh=480, layout=0):
+        m.uc.mem_write(BLK, struct.pack("<18I", size, h, fmt, layout, pitch, w, hh, flags, 0, 0, count, RECTS,
+                                        0, 0, 0, 0, uv, 0))
+        o, v, _ = m.call(d["entry"], {0: 9, 1: f, 2: BLK, 12: d["r12"]})
+        check(not v, "(0.64) reason 9 (YUV) returns with V clear")
+        return o[0] - (1 << 32) if o[0] & 0x80000000 else o[0]
+    def tfu_icfg():
+        return [v for (o, v) in m.writes if o == 0x408]
+    for fl, tt, name in ((0, 40, "BT.601 video range"), (64, 39, "BT.709 video range"), (128, 41, "BT.601 full range")):
+        for _ in range(4):
+            m.finish(R["INT_FRDONE"])      # the jobs ahead of it, on the same buffer
+        nw = len(m.writes)
+        ret = yuv9(flags=fl)
+        for _ in range(4):
+            m.finish(R["INT_FRDONE"])
+        m.hub[R["HUB_INT_STS"]] = m.hub.get(R["HUB_INT_STS"], 0) | 2   # the TFU finishes (V3D_HUB_INT_TFUC)
+        m.irq()
+        for _ in range(4):
+            m.finish(R["INT_FRDONE"])
+        icfg = [v for (o, v) in m.writes[nw:] if o == 0x408]
+        iia = [v for (o, v) in m.writes[nw:] if o == 0x40c]
+        ica = [v for (o, v) in m.writes[nw:] if o == 0x410]
+        ios = [v for (o, v) in m.writes[nw:] if o == 0x420]
+        check(ret == 0 and icfg == [(3 << 18) | (tt << 9) | 1] and iia and ica == [iia[0] + 640 * 480]
+              and ios == [(480 << 16) | 640],
+              "(0.64) NV12 %s: a TFU job, format 3, type %d, CbCr at Y + 640x480: %s" % (name, tt, [hex(x) for x in icfg]))
+    check(yuv9(flags=64 | 128) == -95, "(0.64) NV12 BT.709 full range: -EOPNOTSUPP")
+    check(yuv9(fmt=0x32315559) == -22, "(0.64) I420 (YU12): -EINVAL, the TFU reads two planes only")
+    check(yuv9(size=64) == -22, "(0.64) a YUV present needs the 72-byte block")
+    check(yuv9(uv=640 * 480 * 4) == -22, "(0.64) the CbCr plane outside the buffer: -EINVAL")
+    check(yuv9(pitch=639) == -22, "(0.64) an odd pitch: -EINVAL")
+    check(yuv9(layout=1) == -22, "(0.64) NV12 in a tiled layout: -EINVAL")
+    check(yuv9(uv=640 * 480 + 4) == -22, "(0.64) a CbCr plane not 16-byte aligned: -EINVAL")
+    nw = len(m.writes)
+    check(yuv9(count=0) == 0 and not [v for (o, v) in m.writes[nw:] if o == 0x408],
+          "(0.64) a YUV check without rectangles: 0, and no TFU job")
     # (0.62) -ESTALE: the VDU moves to the other bank
     m.vdu[148] = 0xFE000000 + 7680 * 1080
     check(present9() == -116, "(0.62) reason 9: the screen changed, -ESTALE")
@@ -1855,7 +1893,7 @@ def test_031_present(data):
     check(present9(handle=77) == -2, "(0.61) reason 9: a bad handle, -ENOENT")
     m.output = ""
     mod.command("V3DRender")
-    check("Presents:              12 (" in m.output and "refused:" in m.output,
+    check("Presents:              15 (" in m.output and "refused:" in m.output,
           "(0.31) *V3DRender shows them:\n%s" % [l for l in m.output.splitlines() if "resent" in l or "refused" in l])
     # (0.42) *V3DRender presents: each asked for, oldest first
     m.output = ""
@@ -2591,7 +2629,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.63: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.64: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

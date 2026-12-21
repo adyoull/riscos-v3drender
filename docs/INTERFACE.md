@@ -371,6 +371,42 @@ With `*V3DRender sleep on` or RISC3D reason 8 key `sleep` = 1 (0.53; off by defa
 - **(0.58) A wait inside another's UpCall:** if MWC (or anything) makes a V3DRender wait on the same file while a wait of that file is inside its UpCall 6, and the work isn't done, it ends at once with EINTR, so it can't hold the outer wait. libdrm asks again.
 - **Never sleep:** V3DRender's own waits (PRESENT's slots, job slots, closing, the desktop's 2D). They are mid-operation.
 
+## RISC3D: YUV presents (0.64, the YUV design of 21 Dec 2026)
+
+A present (reason 9) whose `format` is NV12 (`'NV12'`, 0x3231564E) shows a decoder's frame. The block is 72 bytes:
+- word 16, `plane1`: the CbCr plane's offset from the buffer's start;
+- word 17, `plane2`: 0.
+
+`pitch` is the bytes a row of both planes. `pitch2` is 0, or the same as `pitch`.
+
+**How it works:** the TFU converts the frame to RGBA8888 in a UIF scratch buffer of the file's (kept, and grown when needed). Then the ordinary UIF present shows it: a copy, or the compute scaler with `SCALE` (and bilinear). The present's jobs follow the TFU job through the scratch buffer, so the CPU never waits. The fence (flag 16), IN_FENCE, `in_sync`/`out_sync`, the probe and -ESTALE work as for RGB presents.
+
+- **Colour flags:**
+
+| Flags | TFU type | Conversion |
+|---|---|---|
+| none | 40 | BT.601, video range (16–235) |
+| 64 (`BT709`) | 39 | BT.709, video range |
+| 128 (`FULL_RANGE`) | 41 | BT.601, full range |
+| 64 \| 128 | | -EOPNOTSUPP |
+
+- **The TFU's YUV values aren't published.** TFUProbe (in the kit) found them on the Pi, checking every pixel: ICFG input format 3 means two planes (Y, then interleaved CbCr).
+  - No format or type reads three planes, so **I420 (`'YU12'`) gives -EINVAL**.
+  - No type converts BT.709 full range.
+- **-EINVAL:**
+  - a block shorter than 72 bytes;
+  - a layout other than linear (SAND is reserved, as layout 10);
+  - a size of 0 or over 4096;
+  - an odd pitch, or a pitch smaller than the width;
+  - a plane outside the buffer;
+  - a plane or the buffer not 16-byte aligned.
+- **A frame of odd size is taken.** The CbCr plane then has ceil(h/2) rows.
+- **Caps:** `formats` bit 6 (0x5F); `present_flags` 0xFE (64 and 128 added).
+- **Measured on the Pi 4:**
+  - A 1920×1080 frame takes 6 ms to the screen, convert and copy, waited for each time.
+  - The three conversions are within 1 of the CPU's on every pixel.
+- The statistics (V3DRender_Info r8) count YUV presents.
+
 ## RISC3D: IN_FENCE and reason 15, CPURead (0.63, RISC3D 0.18)
 
 From `2026-12-20-risc3d-in-fence-settled-cpuread-0.18.md`. V3DRender registers with flags bit 10 (flags 2041).
@@ -380,7 +416,7 @@ From `2026-12-20-risc3d-in-fence-settled-cpuread-0.18.md`. V3DRender registers w
   - Every job of the present depends on it on the GPU: the scheduler holds them until the fence's queue reaches it, whichever queue that is. The module doesn't wait, and never gives -EBUSY for it.
   - Fence 0: nothing to wait for.
   - A fence whose job a reset lost (the last lost on its queue): -EIO, and nothing is presented.
-- **Reason 15, CPURead:** r1 file, r2 address, r3 length → r0 = 0, or -EINVAL if any page of the range isn't mapped in the caller's context (OS_Memory 65), or the range wraps.
+- **Reason 15, CPURead:** r1 file, r2 address, r3 length → r0 = 0, or -EFAULT (-14; -EINVAL in 0.63) if any page of the range isn't mapped in the caller's context (OS_Memory 65), or the range wraps.
   - It cleans and invalidates the range by address. That reaches every core's caches, MWC workers' included; the whole-cache operation would be this core's only.
   - It's for bytes the GPU wrote that the CPU is about to read, after a wait has seen the fence pass.
 - **Reason 12, wait (fixed in 0.63):** like every request of the file, it now invalidates the file's cached and imported buffers that jobs wrote before it returns. 0.62 left them to the file's next request.

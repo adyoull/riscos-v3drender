@@ -230,6 +230,7 @@ struct v3d_stats
      those that timed out, and drawing presents given -ESTALE */
   uint32_t risc3d_waits, risc3d_wait_timeouts, stale_presents, pad6;
   uint32_t cpu_reads, cpu_read_kb;	/* (0.63) RISC3D_CPURead */
+  uint32_t yuv_presents, pad7;		/* (0.64) YUV presents (TFU, then present) */
 };
 
 /* (0.31) the screen as PRESENT finds it */
