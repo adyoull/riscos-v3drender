@@ -4,6 +4,8 @@
    pixel by pixel against the CPU's conversion, for BT.601 video range,
    BT.709 video range and BT.601 full range; then the refusals (I420,
    BT.709 full range, a short block, a plane outside the buffer), a
+   426x240 picture whose rows are further apart than its width (0.65; the
+   TFU takes rows the width apart) checked the same way, a
    scaled present, a frame of odd size, and the time a 1920x1080 frame
    takes. Needs RISC3D 0.17 or later and a 32 bpp screen for the pixel
    checks. Writes over part of the screen, then asks the Wimp to redraw.
@@ -67,6 +69,8 @@ struct rect { int32_t dst_x, dst_y, width, height, src_x, src_y; };
 static unsigned ctx;
 
 /* an r3d_present block, 72 bytes; returns the present's result */
+static uint32_t layout;			/* R3D_LAYOUT: 0, linear */
+
 static int
 present (uint32_t handle, uint32_t format, uint32_t w, uint32_t h, uint32_t pitch, uint32_t flags,
 	 uint32_t sw, uint32_t sh, const struct rect *r, uint32_t nr, uint32_t uv_off, uint32_t size,
@@ -74,7 +78,7 @@ present (uint32_t handle, uint32_t format, uint32_t w, uint32_t h, uint32_t pitc
 {
   uint32_t b[18];
   memset (b, 0, sizeof b);
-  b[0] = size, b[1] = handle, b[2] = format, b[3] = 0, b[4] = pitch, b[5] = w, b[6] = h;
+  b[0] = size, b[1] = handle, b[2] = format, b[3] = layout, b[4] = pitch, b[5] = w, b[6] = h;
   b[7] = flags | 16, b[8] = sw, b[9] = sh, b[10] = nr, b[11] = (uint32_t) (uintptr_t) r;
   b[16] = uv_off;
   int ret = r3d ("RISC3D_Present", ctx, (unsigned) (uintptr_t) b, 0, 0, 0);
@@ -172,15 +176,20 @@ main (int argc, char **argv)
 
   static const char *const mname[3] = { "BT.601 video range", "BT.709 video range", "BT.601 full range" };
   static const uint32_t mflag[3] = { 0, 64, 128 };
-  const uint32_t RW = 320, RH = 180, DX = 64, DY = 64, SX = 200, SY = 100;
+  const uint32_t RW = 320, RH = 180, DX = 64, DY = 64;
+  for (int pass = 0; pass < 2; pass++)
   for (int m = 0; m < 3; m++)
     {
+      /* pass 1: a 426x240 picture, the frame's top left, its rows P apart */
+      uint32_t SX = pass ? 100 : 200, SY = pass ? 50 : 100;
       struct rect r = { DX, DY, RW, RH, SX, SY };
       uint32_t fence = 0;
-      int pr = present (h, FOURCC_NV12, FW, FH, P, mflag[m], 0, 0, &r, 1, ybytes, 72, &fence);
+      int pr = pass ? present (h, FOURCC_NV12, 426, 240, P, mflag[m], 0, 0, &r, 1, ybytes, 72, &fence)
+	: present (h, FOURCC_NV12, FW, FH, P, mflag[m], 0, 0, &r, 1, ybytes, 72, &fence);
       int wr = pr ? pr : r3d ("RISC3D_Wait", ctx, fence, 200, 0, 0);
       char what[120];
-      snprintf (what, sizeof what, "%s: present %d, fence &%08X, wait %d", mname[m], pr, (unsigned) fence, wr);
+      snprintf (what, sizeof what, "%s%s: present %d, fence &%08X, wait %d", pass ? "426x240, rows 1920 apart, " : "", mname[m], pr,
+		(unsigned) fence, wr);
       check (pr == 0 && fence && wr == 0, what);
       if (!px32 || pr || wr)
 	continue;
@@ -206,7 +215,8 @@ main (int argc, char **argv)
 	    if (d > 3 && !bad++)
 	      fx = x, fy = y, got = p, want = (uint32_t) R | (uint32_t) G << 8 | (uint32_t) B << 16;
 	  }
-      snprintf (what, sizeof what, "%s: %u of %u pixels more than 3 off (worst %u)", mname[m], bad, RW * RH, worst);
+      snprintf (what, sizeof what, "%s%s: %u of %u pixels more than 3 off (worst %u)", pass ? "426x240, rows 1920 apart, " : "",
+		mname[m], bad, RW * RH, worst);
       check (bad == 0, what);
       if (bad)
 	fprintf (out, "    first at %u,%u: screen &%08X, the CPU's R,G,B &%06X\n", fx, fy, (unsigned) got, (unsigned) want);

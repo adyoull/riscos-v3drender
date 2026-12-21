@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.65: NV12 pictures narrower than their pitch fixed; SAND128 probed and left refused (21 December 2026)
+
+- **Why:** ReelHWAccel showed NV12 frames from the Pi's VideoCore through 0.64. A 426×240 picture (Y and CbCr rows 448 bytes apart) came out about 123 out on average (`ReelHWAccel/handoffs/2026-12-21-reelhwaccel-to-v3drender-pi-gpu-way-works-odd-width-sand-answer.md`).
+- **The cause, found with TFUProbe's new NV12 map** (each Y byte names its place) **on the Pi:**
+  - the TFU's two-plane input (format 3) ignores IIS, and steps its rows by the width it converts;
+  - exact whenever pitch = width, wrong for any picture narrower than its pitch;
+  - 0.64's YUVTest never checked such a picture's pixels (its 321×181 case only checked the result).
+- **0.65:** a YUV present converts `pitch` pixels a row (IOS), into a scratch buffer as wide, and shows the picture's width from it.
+  - It costs a few per cent more TFU work, only for padded pictures.
+  - A pitch over 4096 gives -EINVAL.
+- **SAND128 (layout 10), asked for by ReelHWAccel for the Pi 4 HEVC block's frames, was probed and is still refused:**
+  - **What works:** TFU input format 1 reads 128-byte columns, with IIS the column height and ICA the CbCr rows. Rows, columns, heights up to 1632, the CbCr gap, 1920×1080 and any base alignment down to 128 bytes are all right.
+  - **The problem:** each 32-byte chunk is read byte-reversed. ICFG bits 16–17 only swap bytes inside each 32-bit word; no bit found reorders the eight words.
+  - **The HEVC block's frames are in plain order** (ReelHWAccel's `hevcdec_conv.c`, checked against FFmpeg), so the TFU alone can't convert them.
+  - A build taking layout 10 failed YUVTest on the Pi and wasn't delivered.
+  - **Options for later:** a QPU compute pass reading SAND directly, or one that re-orders the chunks before the TFU. ReelHWAccel confirms hevcdec can write nothing but SAND.
+- **Kit 67:**
+  - kit 66's tests, loading 0.65;
+  - **YUVTest** adds a 426×240 picture with rows 1920 apart, checked on every pixel for the three conversions;
+  - **TFUProbe** gains SAND (`-S` with `-ch`, `-co`, `-sw`, `-sh`, `-so`, `-V`), byte maps (`-M`, with `-nw`, `-np` for NV12), single layouts (`-L`) and extra ICFG/IOA bits (`-X`, `-O`).
+- **Tests:**
+  - **New emulator checks:** a 426-wide picture with pitch 640 gives a TFU job 640 wide; layout 10 gives -EINVAL; a pitch over 4096 gives -EINVAL.
+  - **Totals:** host 5,802, emulator 588,395, all passed. Module md5 040d8b5dec8219008ec0188912c551ea.
+- **Pi 4,** with RISC3D 0.19 (release 0.47, V3DRender 0.64 installed):
+  - **Before:** YUVTest's new check failed on 0.64 (57,541 of 57,600 pixels wrong).
+  - **With 0.65:** every check passed. All three conversions of the 426-wide picture were within 1 on all 57,600 pixels; 1080p frames took 6 ms; 0 MMU errors.
+  - **ReelHWAccel's own HWVTest 0.1.23** (`-N -P 0x0`, `ReelHWAccel$GPUAnyWidth` set) on the 426×240 clip: 30 pictures by the GPU, 0.6 ms each. On the screen they were a mean 0.10 out against the ARM's conversion; every picture is as FFmpeg's.
+  - **Afterwards:** the installed 0.64 was loaded back, with 2D on.
+
 ## 0.64: YUV presents (NV12, converted by the TFU); CPURead's -EFAULT (21 December 2026)
 
 - **Why:** RISC3D's YUV video design (`2026-12-21-risc3d-yuv-video-gpu-design-proposal.md`, agreed with EtnaRender, riscos-mesa and V3DRender, with the last points in `…-yuv-design-last-points.md`): a present whose source is a decoder's YUV frame, converted and shown on the GPU. The owner said go on 21 Dec.

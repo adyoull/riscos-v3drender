@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 64		/* 0.64 */
+#define VERSION 65		/* 0.65 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -1299,6 +1299,10 @@ screen_sig (const struct v3d_screen *s)
 #define FOURCC_YU12 0x32315559u		/* I420: Y, then U and V planes */
 #define FOURCC_NV12 0x3231564Eu		/* Y, then interleaved U and V */
 #define TFU_ICFG_2PLANE 3u		/* the input format: Y, then CbCr */
+/* (0.65) Input format 1 is SAND128 (IIS the column height), but the TFU
+   reads each 32-byte chunk byte-reversed, so it can't take the HEVC
+   block's frames: layout 10 stays refused. And format 3 ignores IIS: rows
+   are the width apart, so a frame is converted pitch wide (below). */
 #define TFU_TTYPE_601 40u		/* BT.601, video range (16-235) */
 #define TFU_TTYPE_709 39u		/* BT.709, video range */
 #define TFU_TTYPE_601_FULL 41u		/* BT.601, full range (JPEG's) */
@@ -1317,22 +1321,26 @@ yuv_bo (int f, uint32_t h, uint32_t *gpu, uint64_t *bytes)
   return 0;
 }
 
+static int yuv_tfu_present (int f, uint32_t *w, uint32_t ttype, uint32_t icfg, uint32_t iia,
+			    uint32_t iis, uint32_t ica);
+
 /* w: the block's 18 words (checked: size >= 72, format YU12 or NV12) */
 static int
-yuv_present (int f, uint32_t *w, uint32_t *blk)
+yuv_present (int f, uint32_t *w)
 {
   int nv12 = w[2] == FOURCC_NV12;
   uint32_t width = w[5], height = w[6], pitch = w[4];
   uint32_t cpitch = nv12 ? pitch : pitch / 2;
-  if (!nv12 || w[3] != 0)		/* NV12 in linear planes only (SAND: later) */
+  if (!nv12 || w[3] != 0)		/* NV12 in linear planes only */
     return -V3D_EINVAL;
   uint32_t ttype = (w[7] & 128) ? TFU_TTYPE_601_FULL : (w[7] & 64) ? TFU_TTYPE_709 : TFU_TTYPE_601;
   if ((w[7] & (64 | 128)) == (64 | 128))
     return -V3D_EOPNOTSUPP;		/* BT.709 full range: no type for it */
-  if (!width || !height || width > 4096 || height > 4096 || pitch < width || (pitch & 1)
-      || (w[14] && w[14] != cpitch) || (nv12 && w[17]))
-    return -V3D_EINVAL;
   uint32_t ch = (height + 1) / 2;
+  if (!width || !height || width > 4096 || height > 4096 || (nv12 && w[17]))
+    return -V3D_EINVAL;
+  if (pitch < width || (pitch & 1) || (w[14] && w[14] != cpitch))
+    return -V3D_EINVAL;
   uint32_t src_gpu;
   uint64_t bytes;
   int e = yuv_bo (f, w[1], &src_gpu, &bytes);
@@ -1343,10 +1351,24 @@ yuv_present (int f, uint32_t *w, uint32_t *blk)
       || (!nv12 && (uint64_t) w[17] + (uint64_t) cpitch * ch > bytes)
       || (w[16] & 15) || (w[17] & 15) || (src_gpu & 15))
     return -V3D_EINVAL;
+  /* (0.65) the TFU's two-plane input takes its rows the width apart
+     (IIS is ignored): convert the frame pitch wide, then show its width */
+  return yuv_tfu_present (f, w, ttype, TFU_ICFG_2PLANE << 18, src_gpu, pitch, src_gpu + w[16]);
+}
+
+/* the TFU job (icfg: the input format and its bits), then the present */
+static int
+yuv_tfu_present (int f, uint32_t *w, uint32_t ttype, uint32_t icfg, uint32_t iia, uint32_t iis,
+		 uint32_t ica)
+{
+  uint32_t width = w[5], height = w[6], tw = iis;	/* the TFU converts iis pixels a row */
+  int e;
   if (!w[10])
     return 0;				/* a check of the source: done */
+  if (tw > 4096)
+    return -V3D_EINVAL;
   /* the scratch: RGBA8888, UIF without XOR, padded to UIF columns */
-  uint32_t ph = (height + 7) & ~7u, need = ((width + 31) & ~31u) * ph * 4;
+  uint32_t ph = (height + 7) & ~7u, need = ((tw + 31) & ~31u) * ph * 4;
   if (yuv_scratch_bytes[f] < need)
     {
       if (yuv_scratch[f])
@@ -1371,13 +1393,13 @@ yuv_present (int f, uint32_t *w, uint32_t *blk)
     return e;
   struct drm_v3d_submit_tfu t;
   memset (&t, 0, sizeof t);
-  t.icfg = (TFU_ICFG_2PLANE << 18) | (ttype << 9);
-  t.iia = src_gpu;
-  t.iis = pitch;
-  t.ica = src_gpu + w[16];
+  t.icfg = icfg | (ttype << 9);
+  t.iia = iia;
+  t.iis = iis;
+  t.ica = ica;
   t.iua = 0;
   t.ioa = scr_gpu | (TFU_IOA_UIF << 3);
-  t.ios = (height << 16) | width;
+  t.ios = (height << 16) | tw;
   t.bo_handles[0] = yuv_scratch[f];
   t.bo_handles[1] = w[1];
   t.in_sync = w[12];			/* (or IN_FENCE, through dev->in_fence) */
@@ -1400,7 +1422,6 @@ yuv_present (int f, uint32_t *w, uint32_t *blk)
   a.rect_count = w[10];
   a.rects = w[11];
   a.out_sync = w[13];
-  (void) blk;
   return v3d_ioctl (dev, f, DRM_IOCTL_RISCOS_PRESENT, &a);
 }
 
@@ -1550,7 +1571,7 @@ gpu_call (regs *r)
 	  {
 	    uint32_t jobs = dev->present.jobs;
 	    dev->in_fence = in_fence;
-	    int ret = yuv_present (f, w, (uint32_t *) blk);
+	    int ret = yuv_present (f, w);
 	    dev->in_fence.seq = 0;
 	    if (size >= 64 && (w[7] & 16) && dev->present.jobs != jobs)
 	      ((uint32_t *) blk)[15] = pack_fence (dev->present.slot_fence[dev->present.slot]);

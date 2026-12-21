@@ -30,13 +30,20 @@ static uint32_t sync;
 static FILE *out;
 static unsigned cstride = 32;	/* -s: I420's chroma rows at the full Y stride */
 
-#define W 64u
-#define H 16u
+static uint32_t W = 64, H = 16;
+/* -S: SAND128 (8-bit): two 128-byte columns, each SAND_CH rows high: Y
+   rows from the column's start, interleaved CbCr from H x 128 */
+static int sand, vfirst, only = -1;
+static uint32_t xicfg, xioa, soff;
+static int map;
+static uint32_t npitch;	/* -np: NV12 map mode's row pitch (W by default) */	/* -M: SAND Y bytes give their place (x %% 128 * 2 + column), CbCr 128: print what each output pixel read */	/* -so: the SAND source this many bytes into its buffer */	/* -X, -O: bits ORed into ICFG and IOA */	/* -V: SAND's CbCr written Cr first; -L n: that layout only */
+static uint32_t SAND_CH = 32, SAND_COFF = 16 * 128;	/* -ch rows, -co rows */
+#define SAND_COL (SAND_CH * 128u)
 #define Y_OFF 0u
 #define U_OFF 8192u
 #define V_OFF 12288u
 #define UV_OFF 16384u
-#define SRC_BYTES 32768u
+static uint32_t SRC_BYTES = 32768, DST_BYTES = 32768;
 
 struct bo { uint32_t handle, gpu; uint8_t *cpu; };
 
@@ -91,7 +98,42 @@ static const struct { uint8_t y, u, v, r, g, b; const char *name; } band[4] = {
 static void
 fill (uint8_t *s)
 {
-  memset (s, 0, SRC_BYTES);
+  memset (s, 0, SRC_BYTES - (sand ? soff : 0));
+  if (!sand && map)
+    {
+      /* NV12, Y bytes give their place, CbCr 128 */
+      uint32_t p = npitch ? npitch : W;
+      for (uint32_t y = 0; y < H; y++)
+	for (uint32_t x = 0; x < W; x++)
+	  s[Y_OFF + y * p + x] = (uint8_t) (x * 3 + y * 17);
+      for (uint32_t y = 0; y < H / 2; y++)
+	for (uint32_t x = 0; x < W; x++)
+	  s[UV_OFF + y * p + x] = 128;
+      return;
+    }
+  if (sand && map)
+    {
+      for (uint32_t y = 0; y < H; y++)
+	for (uint32_t x = 0; x < W; x++)
+	  s[(x / 128) * SAND_COL + y * 128 + x % 128] = (uint8_t) ((x % 128) * 2 + (x / 128) + y * 64);
+      for (uint32_t y = 0; y < H / 2; y++)
+	for (uint32_t x = 0; x < W; x++)
+	  s[(x / 128) * SAND_COL + SAND_COFF + y * 128 + x % 128] = 128;
+      return;
+    }
+  if (sand)
+    {
+      for (uint32_t y = 0; y < H; y++)
+	for (uint32_t x = 0; x < W; x++)
+	  s[(x / 128) * SAND_COL + y * 128 + x % 128] = band[(y / 4) % 4].y;
+      for (uint32_t y = 0; y < H / 2; y++)
+	for (uint32_t x = 0; x < W; x++)
+	  {
+	    int b = (int) ((y * 2 / 4) % 4);
+	    s[(x / 128) * SAND_COL + SAND_COFF + y * 128 + x % 128] = ((x & 1) ^ vfirst) ? band[b].v : band[b].u;
+	  }
+      return;
+    }
   for (uint32_t y = 0; y < H; y++)
     for (uint32_t x = 0; x < W; x++)
       s[Y_OFF + y * W + x] = band[y / 4].y;
@@ -130,6 +172,32 @@ main (int argc, char **argv)
 	    return 1;
 	  }
       }
+    else if (!strcmp (argv[i], "-X") && i + 1 < argc)
+      xicfg = (uint32_t) strtoul (argv[++i], 0, 0);
+    else if (!strcmp (argv[i], "-O") && i + 1 < argc)
+      xioa = (uint32_t) strtoul (argv[++i], 0, 0);
+    else if (!strcmp (argv[i], "-V"))
+      vfirst = 1;
+    else if (!strcmp (argv[i], "-L") && i + 1 < argc)
+      only = atoi (argv[++i]);
+    else if (!strcmp (argv[i], "-S"))
+      sand = 1, W = 256;
+    else if (!strcmp (argv[i], "-np") && i + 1 < argc)
+      npitch = (uint32_t) atoi (argv[++i]);
+    else if (!strcmp (argv[i], "-M"))
+      map = 1;
+    else if (!strcmp (argv[i], "-so") && i + 1 < argc)
+      soff = (uint32_t) strtoul (argv[++i], 0, 0);
+    else if (!strcmp (argv[i], "-nw") && i + 1 < argc)
+      W = (uint32_t) atoi (argv[++i]);
+    else if (!strcmp (argv[i], "-sw") && i + 1 < argc)
+      W = (uint32_t) atoi (argv[++i]);
+    else if (!strcmp (argv[i], "-sh") && i + 1 < argc)
+      H = (uint32_t) atoi (argv[++i]);
+    else if (!strcmp (argv[i], "-ch") && i + 1 < argc)
+      SAND_CH = (uint32_t) atoi (argv[++i]);
+    else if (!strcmp (argv[i], "-co") && i + 1 < argc)
+      SAND_COFF = (uint32_t) atoi (argv[++i]) * 128;
     else if (!strcmp (argv[i], "-s"))
       cstride = W;
     else if (!strcmp (argv[i], "-f") && i + 2 < argc)
@@ -155,32 +223,52 @@ main (int argc, char **argv)
   ioctl_ (DRM_IOCTL_SYNCOBJ_CREATE, &sc);
   sync = sc.handle;
   struct bo src, dst;
-  if (bo_new (&src, SRC_BYTES) || bo_new (&dst, 8192))
+  if (sand)
+    {
+      SRC_BYTES = ((W + 127) / 128) * SAND_COL + soff;
+      DST_BYTES = ((W + 31) & ~31u) * ((H + 7) & ~7u) * 4;
+      fprintf (out, "SAND: %ux%u, column height %u, CbCr from row %u\n", (unsigned) W, (unsigned) H,
+	       (unsigned) SAND_CH, (unsigned) (SAND_COFF / 128));
+    }
+  if (!sand && map)
+    DST_BYTES = ((W + 31) & ~31u) * ((H + 7) & ~7u) * 4;
+  if (bo_new (&src, SRC_BYTES) || bo_new (&dst, DST_BYTES))
     {
       fprintf (stderr, "no buffers\n");
       return 1;
     }
-  fill (src.cpu);
-  fprintf (out, "I420 chroma stride %u\n", cstride);
+  fill (src.cpu + (sand ? soff : 0));
+  if (sand)
+    fprintf (out, "SAND source at buffer + %u: GPU &%08X\n", (unsigned) soff, (unsigned) (src.gpu + soff));
+  fprintf (out, "ICFG |= &%08X, IOA |= &%08X\n", (unsigned) xicfg, (unsigned) xioa);
+  fprintf (out, "I420 chroma stride %u%s\n", cstride, sand ? (vfirst ? "; SAND, CbCr written Cr first" : "; SAND, CbCr written Cb first") : "");
   fprintf (out, "TFUProbe: types %u-%u, coefficients &%08X &%08X &%08X &%08X\n",
 	   first, last, (unsigned) coef[0], (unsigned) coef[1], (unsigned) coef[2], (unsigned) coef[3]);
   fprintf (out, "expected (RGBA8888 words): red &FF0000FF, green &FF00FF00, blue &FFFF0000, white &FFFFFFFF\n");
   static const char *const lname[3] = { "NV12 (ICA=UV)", "I420 (ICA=U, IUA=V)", "I420 (ICA=V, IUA=U)" };
+  /* -S: the stride register's possible meanings, CbCr at Y + c_off, or 0 */
+  static const char *const sname[8] = { "SAND IIS=colheight", "SAND IIS=colstride", "SAND IIS=128",
+    "SAND IIS=width", "SAND IIS=height", "SAND IIS=colheight/2", "SAND ICA=0 IIS=colheight", "SAND ICA=0 IIS=colstride" };
+  const uint32_t siis[8] = { SAND_CH, SAND_COL, 128, 256, 16, SAND_CH / 2, SAND_CH, SAND_COL };
+  int nl = sand ? 8 : 3;
   unsigned timeouts = 0, jobs = 0, changed = 0, hits = 0;
   for (unsigned fm = ffirst; fm <= flast; fm++)
   for (unsigned t = first; t <= last && timeouts < 6; t++)
-    for (int l = 0; l < 3 && timeouts < 6; l++)
+    for (int l = 0; l < nl && timeouts < 6; l++)
       {
+	const char *ln = sand ? sname[l] : lname[l];
+	if (only >= 0 && l != only)
+	  continue;
 	uint32_t *d = (uint32_t *) dst.cpu;
-	for (unsigned i = 0; i < 8192 / 4; i++)
+	for (unsigned i = 0; i < DST_BYTES / 4; i++)
 	  d[i] = 0xDEADBEEF;
 	struct drm_v3d_submit_tfu j = {
-	  .icfg = (fm << 18) | (t << 9),	/* the format and type tried */
-	  .iia = src.gpu + Y_OFF,
-	  .iis = W,
-	  .ica = src.gpu + (l == 0 ? UV_OFF : l == 1 ? U_OFF : V_OFF),
-	  .iua = l == 0 ? 0 : src.gpu + (l == 1 ? V_OFF : U_OFF),
-	  .ioa = dst.gpu | (6u << 3),		/* UIF, no XOR */
+	  .icfg = (fm << 18) | (t << 9) | xicfg,	/* the format and type tried */
+	  .iia = src.gpu + Y_OFF + (sand ? soff : 0),
+	  .iis = sand ? siis[l] : (npitch ? npitch : W),
+	  .ica = sand ? (l >= 6 ? 0 : src.gpu + soff + SAND_COFF) : src.gpu + (l == 0 ? UV_OFF : l == 1 ? U_OFF : V_OFF),
+	  .iua = sand || l == 0 ? 0 : src.gpu + (l == 1 ? V_OFF : U_OFF),
+	  .ioa = dst.gpu | (6u << 3) | xioa,	/* UIF, no XOR */
 	  .ios = (H << 16) | W,
 	  .coef = { coef[0], coef[1], coef[2], coef[3] },
 	  .bo_handles = { dst.handle, src.handle },
@@ -192,19 +280,51 @@ main (int argc, char **argv)
 	if (w == -62)
 	  {
 	    timeouts++;
-	    fprintf (out, "fmt %2u type %3u %-20s: timed out\n", fm, t, lname[l]);
+	    fprintf (out, "fmt %2u type %3u %-26s: timed out\n", fm, t, ln);
 	    continue;
 	  }
 	if (r || w)
 	  {
-	    fprintf (out, "fmt %2u type %3u %-20s: submit %d, wait %d\n", fm, t, lname[l], r, w);
+	    fprintf (out, "fmt %2u type %3u %-26s: submit %d, wait %d\n", fm, t, ln, r, w);
+	    continue;
+	  }
+	if (map && !sand)
+	  {
+	    /* NV12: how many output pixels hold their own Y; the first few rows */
+	    uint32_t p = npitch ? npitch : W, bad = 0, fx = 0, fy = 0;
+	    for (uint32_t y = 0; y < H; y++)
+	      for (uint32_t x = 0; x < W; x++)
+		if ((d[uif_pixel_offset ((H + 7) & ~7u, x, y, 0) / 4] & 255) != (uint8_t) (x * 3 + y * 17) && !bad++)
+		  fx = x, fy = y;
+	    fprintf (out, "NV12 %ux%u, pitch %u: %u of %u pixels not their own Y (first at %u,%u)\n", (unsigned) W,
+		     (unsigned) H, (unsigned) p, (unsigned) bad, (unsigned) (W * H), (unsigned) fx, (unsigned) fy);
+	    for (uint32_t y = 0; y < 2; y++)
+	      {
+		fprintf (out, "row %u:", (unsigned) y);
+		for (uint32_t x = 0; x < 24; x++)
+		  fprintf (out, " %02X", (unsigned) (d[uif_pixel_offset ((H + 7) & ~7u, x, y, 0) / 4] & 255));
+		fprintf (out, "\n");
+	      }
+	    continue;
+	  }
+	if (map)
+	  {
+	    /* rows 0 and 1: what each output pixel read (its R) */
+	    for (uint32_t y = 0; y < 2; y++)
+	      {
+		fprintf (out, "row %u:", (unsigned) y);
+		for (uint32_t x = 0; x < W; x++)
+		  fprintf (out, "%s%02X", x % 32 ? " " : "\n  ", (unsigned) (d[uif_pixel_offset ((H + 7) & ~7u, x, y, 0) / 4] & 255));
+		fprintf (out, "\n");
+	      }
 	    continue;
 	  }
 	uint32_t px[4];
 	int same = 1, all = 1;
 	for (int b = 0; b < 4; b++)
 	  {
-	    px[b] = d[uif_pixel_offset (H, 33, (uint32_t) b * 4 + 1, 0) / 4];
+	    /* sand: a pixel in the second column, which the first can't fake */
+	    px[b] = d[uif_pixel_offset ((H + 7) & ~7u, sand ? 161 : 33, (uint32_t) b * 4 + 1, 0) / 4];
 	    if (px[b] != 0xDEADBEEF)
 	      same = 0;
 	    if (!near (px[b], band[b].r, band[b].g, band[b].b))
@@ -214,7 +334,7 @@ main (int argc, char **argv)
 	  continue;
 	changed++;
 	hits += all;
-	fprintf (out, "fmt %2u type %3u %-20s: %s &%08X &%08X &%08X &%08X\n", fm, t, lname[l], all ? "**" : "  ",
+	fprintf (out, "fmt %2u type %3u %-26s: %s &%08X &%08X &%08X &%08X\n", fm, t, ln, all ? "**" : "  ",
 		 (unsigned) px[0], (unsigned) px[1], (unsigned) px[2], (unsigned) px[3]);
 	if (all)
 	  {
@@ -222,7 +342,8 @@ main (int argc, char **argv)
 	    unsigned bad = 0;
 	    for (uint32_t y = 0; y < H; y++)
 	      for (uint32_t x = 0; x < W; x++)
-		if (!near (d[uif_pixel_offset (H, x, y, 0) / 4], band[y / 4].r, band[y / 4].g, band[y / 4].b))
+		if (!near (d[uif_pixel_offset ((H + 7) & ~7u, x, y, 0) / 4], band[(y / 4) % 4].r, band[(y / 4) % 4].g,
+			   band[(y / 4) % 4].b))
 		  bad++;
 	    fprintf (out, "    every pixel: %u of %u off\n", bad, W * H);
 	  }

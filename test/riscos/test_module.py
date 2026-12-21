@@ -626,7 +626,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 64 and out[8] != 0, "version 0.64, statistics in r8")
+    check(out[0] == 65 and out[8] != 0, "version 0.65, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -1870,6 +1870,20 @@ def test_031_present(data):
         check(ret == 0 and icfg == [(3 << 18) | (tt << 9) | 1] and iia and ica == [iia[0] + 640 * 480]
               and ios == [(480 << 16) | 640],
               "(0.64) NV12 %s: a TFU job, format 3, type %d, CbCr at Y + 640x480: %s" % (name, tt, [hex(x) for x in icfg]))
+    # (0.65) the TFU's two-plane input steps its rows by the width (IIS ignored), so a
+    # picture narrower than its pitch is converted pitch wide (IOS) and shown at its width
+    for _ in range(4):
+        m.finish(R["INT_FRDONE"])
+    nw = len(m.writes)
+    ret = yuv9(pitch=640, w=426, hh=240)
+    for _ in range(4):
+        m.finish(R["INT_FRDONE"])
+    m.hub[R["HUB_INT_STS"]] = m.hub.get(R["HUB_INT_STS"], 0) | 2
+    m.irq()
+    ios = [v for (o, v) in m.writes[nw:] if o == 0x420]
+    check(ret == 0 and ios == [(240 << 16) | 640], "(0.65) NV12 426 wide, pitch 640: the TFU converts 640 a row: %s" % [hex(x) for x in ios])
+    check(yuv9(layout=10, pitch=736, uv=480 * 128) == -22, "(0.65) SAND128 (layout 10): -EINVAL (the TFU reads it byte-reversed)")
+    check(yuv9(pitch=4098, w=640) == -22, "(0.65) a pitch over 4096: -EINVAL")
     check(yuv9(flags=64 | 128) == -95, "(0.64) NV12 BT.709 full range: -EOPNOTSUPP")
     check(yuv9(fmt=0x32315559) == -22, "(0.64) I420 (YU12): -EINVAL, the TFU reads two planes only")
     check(yuv9(size=64) == -22, "(0.64) a YUV present needs the 72-byte block")
@@ -1893,7 +1907,7 @@ def test_031_present(data):
     check(present9(handle=77) == -2, "(0.61) reason 9: a bad handle, -ENOENT")
     m.output = ""
     mod.command("V3DRender")
-    check("Presents:              15 (" in m.output and "refused:" in m.output,
+    check("Presents:              16 (" in m.output and "refused:" in m.output,
           "(0.31) *V3DRender shows them:\n%s" % [l for l in m.output.splitlines() if "resent" in l or "refused" in l])
     # (0.42) *V3DRender presents: each asked for, oldest first
     m.output = ""
@@ -2629,7 +2643,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.64: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.65: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

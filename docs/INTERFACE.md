@@ -401,6 +401,8 @@ A present (reason 9) whose `format` is NV12 (`'NV12'`, 0x3231564E) shows a decod
   - a plane outside the buffer;
   - a plane or the buffer not 16-byte aligned.
 - **A frame of odd size is taken.** The CbCr plane then has ceil(h/2) rows.
+- **(0.65) A picture narrower than its pitch** (a decoder's padded rows, such as 426 wide with 448-byte rows) is converted `pitch` pixels wide and shown at its width. The TFU's two-plane input steps its rows by the width it converts, and ignores its stride register; 0.64 converted only `width` pixels a row, so such pictures came out wrong. `pitch` is at most 4096.
+- **(0.65) SAND128 (layout 10) stays -EINVAL.** The TFU's input format 1 reads 128-byte columns (IIS the column height), but with each 32-byte chunk byte-reversed. ICFG bits 16–17 only swap bytes within each 32-bit word. So the HEVC block's frames, in plain order, can't be converted by the TFU alone.
 - **Caps:** `formats` bit 6 (0x5F); `present_flags` 0xFE (64 and 128 added).
 - **Measured on the Pi 4:**
   - A 1920×1080 frame takes 6 ms to the screen, convert and copy, waited for each time.

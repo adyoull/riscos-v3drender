@@ -1,5 +1,5 @@
 | (0.64) YUV presents through RISC3D (needs RISC3D 0.17 or later, and a
-| 32 bpp screen for the pixel checks): loads this kit's V3DRender 0.64,
+| 32 bpp screen for the pixel checks): loads this kit's V3DRender 0.65,
 | runs YUVTest into YUVResults, and writes over part of the screen.
-RMEnsure V3DRender 0.64 RMLoad <Obey$Dir>.V3DRender
+RMEnsure V3DRender 0.65 RMLoad <Obey$Dir>.V3DRender
 <Obey$Dir>.YUVTest -o <Obey$Dir>.YUVResults
