@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.63: IN_FENCE, RISC3D_CPURead (reason 15), and RISC3D_Wait invalidating as every wait does (20 December 2026)
+
+- **Why:** Strada asked to present a frame that Mesa's render is still drawing without waiting for it on the CPU. RISC3D settled how (`2026-12-20-risc3d-in-fence-settled-cpuread-0.18.md`):
+  - a present flag `IN_FENCE` (32), carrying a fence in `in_sync`;
+  - fences good from any file on the GPU;
+  - a new call for the CPU reading what the GPU wrote, `RISC3D_CPURead` (RISC3D 0.18, driver reason 15, flags bit 10).
+- **0.63:**
+  - Registers with flags 2041 (bit 10 added).
+  - **Fences are GPU-wide,** as they already were: job numbers are the GPU's, one counter per queue. A fence for a job not yet given out is now -EINVAL, in both reason 12 and IN_FENCE.
+  - **Reason 9, flag 32 (`IN_FENCE`):** `in_sync` is a fence. Every job of the present depends on it on the GPU, through the scheduler's dependencies (a new `in_fence` in the device, added to each job's deps alongside its sync object's). It works whichever queue the fence is on. The module doesn't wait, and never gives -EBUSY for it.
+    - Fence 0: nothing to wait for.
+    - A fence a reset lost: -EIO, nothing presented.
+  - **Reason 15 (`CPURead`):** r2 address, r3 length. It cleans and invalidates the range by address, which reaches every core, MWC workers' included.
+    - -EINVAL if any page of the range isn't mapped in the caller's context (OS_Memory 65), or the range wraps.
+    - `*V3DRender requests` counts the calls and the KB.
+  - **Reason 12 (wait), fixed:** like every request through `v3d_ioctl`, it now services retired jobs and invalidates the file's cached and imported buffers that jobs wrote before it returns. 0.62 left them to the file's next request, so a program that waited with RISC3D_Wait and then read a cached buffer with the CPU could see stale lines.
+  - **Caps:** present_flags 0x3E; features 0x1BE (bit 7 IN_FENCE, bit 8 CPURead).
+- **Tests:**
+  - **New emulator checks:**
+    - IN_FENCE: on a fence not yet passed (taken, with its own fence), on fence 0, on a fence already passed, on a fence from the future (-EINVAL), on no such queue (-EINVAL);
+    - reason 12 on a fence from the future (-EINVAL);
+    - reason 15: a mapped range, 0 bytes, running off mapped memory (-EINVAL), wrapping (-EINVAL);
+    - the caps;
+    - flag 64 now the unknown one.
+  - **Totals:** host 5,802, emulator 585,849, all passed. check-pic: 470 GOT entries, 467 moved. Module md5 555f4ba42e3a47d8a47a43aadd81fca1. Kit 65 (md5 b848c5c2a387a9f1916da67e4f60e3ef): kit 64's tests, loading 0.63.
+- **Pi**, from `$.Test.V63`, with RISC3D 0.17 (release 0.46) installed:
+  - kit 65's V3DCheck and V3DJob all passed, with 0 MMU errors;
+  - RISC3D's `gputest draw` passed: caps present_flags &3E and features &1BE, three CPU_WROTE | FENCE presents waited to 0, release 0, release again -22.
+  - **Afterwards:** the installed 0.62 was loaded again from `!RISC3D.GPU`, with 2D on.
+  - **Not yet tried on the Pi:** IN_FENCE and CPURead, which wait for RISC3D 0.18's gputest.
+
 ## 0.62: RISC3D 0.17's wait, caps and release (reasons 12–14); the present's fence, CPU_WROTE and -ESTALE (20 December 2026)
 
 - **Why:** Strada asked RISC3D to take over the per-driver work of presenting (`2026-12-20-strada-to-risc3d-present-per-driver-fixes.md`), so a program presents, waits and frees memory through RISC3D alone, never knowing which GPU it's on. RISC3D settled 0.17 with Strada, riscos-mesa, V3DRender, EtnaRender and PanRender (`2026-12-20-risc3d-0.17-unified-spec.md`), and asked for 0.62.

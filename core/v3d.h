@@ -229,6 +229,7 @@ struct v3d_stats
   /* (0.62) RISC3D 0.17: RISC3D_Wait calls that weren't done when made,
      those that timed out, and drawing presents given -ESTALE */
   uint32_t risc3d_waits, risc3d_wait_timeouts, stale_presents, pad6;
+  uint32_t cpu_reads, cpu_read_kb;	/* (0.63) RISC3D_CPURead */
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -274,6 +275,7 @@ struct v3d_dev
   struct v3d_job *head[V3D_NQ], *tail[V3D_NQ];	/* waiting, oldest first */
   volatile uint32_t completed[V3D_NQ];
   uint32_t lost[V3D_NQ];		/* (0.62) the last job a reset lost, per queue */
+  struct v3d_fence in_fence;		/* (0.63) RISC3D's IN_FENCE: every job of the present now waits for it */
   uint32_t emitted[V3D_NQ];
   struct v3d_job jobs[V3D_MAX_JOBS];
   struct v3d_job *free_jobs;

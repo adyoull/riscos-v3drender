@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 62		/* 0.62 */
+#define VERSION 63		/* 0.63 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -396,6 +396,12 @@ show_requests (void)
   write_dec (st->risc3d_wait_timeouts);
   write0 ("; presents given -ESTALE (the screen changed): ");
   write_dec (st->stale_presents);
+  newline ();
+  write0 ("  RISC3D_CPURead: ");		/* (0.63) */
+  write_dec (st->cpu_reads);
+  write0 (" calls, ");
+  write_dec (st->cpu_read_kb);
+  write0 (" KB invalidated");
   newline ();
   /* (0.59) */
   uint32_t pubs = 0;
@@ -758,7 +764,7 @@ register_risc3d (void)
   risc3d_register = n.r[0];
   /* flags: bit 0 a DRM device; (0.20) bit 3 answers reason 4, hardware */
   regs r = {{ 0, (unsigned) driver_entry, 0, (unsigned) "V3DRender (the Pi 4's GPU)",
-	      1 | 8 | 16 | 32 | 64 | 128 | 256 | 512, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6; (0.45) bit 6: 7; (0.51) bit 7: 8; (0.61) bit 8: 9-11; (0.62) bit 9: 12-14 */
+	      1 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024, SWI_BASE + 3, (unsigned) "v3d" }};	/* (0.44) bit 5: reason 6; (0.45) bit 6: 7; (0.51) bit 7: 8; (0.61) bit 8: 9-11; (0.62) bit 9: 12-14; (0.63) bit 10: 15 */
   log_once (1u << 0, "registering with RISC3D");
   registered = !swix_regs (risc3d_register, &r);
   log_once (1u << 1, registered ? "registered with RISC3D" : "RISC3D refused the registration");
@@ -1273,6 +1279,33 @@ screen_sig (const struct v3d_screen *s)
   return h ? h : 1;
 }
 
+/* (0.63) a fence word back to the job it names: its queue's whole
+   number, from the last finished one (29 bits compared wrapping).
+   Fences are GPU-wide: the job numbers are the GPU's, not a file's.
+   -EINVAL: no such queue, or a job not yet given out. *fc.seq 0: done
+   (or fence 0). */
+static int
+unpack_fence (uint32_t fw, struct v3d_fence *fc)
+{
+  uint32_t q = fw >> 29;
+  fc->q = 0;
+  fc->seq = 0;
+  if (!fw)
+    return 0;
+  if (q >= V3D_NQ)
+    return -V3D_EINVAL;
+  uint32_t c = dev->completed[q], e = dev->emitted[q];
+  int32_t d = (int32_t) ((c - (fw & 0x1FFFFFFFu)) << 3) >> 3;
+  uint32_t seq = c - (uint32_t) d;
+  if ((int32_t) (seq - e) > 0)
+    return -V3D_EINVAL;			/* from the future */
+  fc->q = q;
+  fc->seq = d >= 0 ? 0 : seq;		/* done: nothing to wait for */
+  if (d >= 0 && seq && dev->lost[q] == seq)
+    return -V3D_EIO;			/* done, but a reset lost it */
+  return 0;
+}
+
 /* (0.62) RISC3D_GPUCaps (reason 13): struct r3d_gpu_caps, whole words
    only, never past the buffer. Needs no file and doesn't touch the GPU. */
 static uint32_t
@@ -1282,13 +1315,16 @@ gpu_caps (uint32_t *buf, uint32_t size)
     40,					/* size */
     0x7,				/* layouts: linear, UIF, UIF XOR */
     0x1F,				/* formats: all five */
-    0x1E,				/* present flags: scale, bilinear, CPU_WROTE, FENCE */
+    0x3E,				/* present flags: scale, bilinear, CPU_WROTE, FENCE,
+					   (0.63) IN_FENCE */
     1 | 1u << 16,			/* align_x 1, align_y 1 */
     1,					/* src_rows */
     1,					/* src_pitch_align */
     4096,				/* page */
-    0x3E,				/* features: sync objects, FENCE + Wait,
-					   Import + Release, -ESTALE, -EBUSY */
+    0x1BE,				/* features: sync objects, FENCE + Wait,
+					   Import + Release, -ESTALE, -EBUSY;
+					   (0.63) 7 IN_FENCE, fences GPU-wide;
+					   8 CPURead */
     DRM_RISCOS_PRESENT_MAX_RECTS,	/* max_rects */
   };
   uint32_t words = (size > sizeof caps ? (uint32_t) sizeof caps : size) / 4;
@@ -1347,8 +1383,19 @@ gpu_call (regs *r)
 	   the last job's fence into word 15 (offset 60) */
 	if (!w[1] && !w[10])
 	  w[2] = w[3] = w[4] = w[5] = w[6] = 0;	/* (0.62) a probe: only "this screen?" */
-	if (w[3] > 2 || (w[7] & ~31u) || w[14])
+	if (w[3] > 2 || (w[7] & ~63u) || w[14])
 	  return -V3D_EINVAL;
+	/* (0.63) 32 IN_FENCE: in_sync is a fence (any file's): every job of
+	   this present waits for it on the GPU, in queue order. A fence a
+	   reset lost: -EIO, nothing presented */
+	struct v3d_fence in_fence = { 0, 0 };
+	if (w[7] & 32)
+	  {
+	    int e = unpack_fence (w[12], &in_fence);
+	    if (e)
+	      return e;
+	    w[12] = 0;
+	  }
 	if (size >= 64)
 	  ((uint32_t *) blk)[15] = 0;	/* fence: none, unless asked for and work done */
 	/* (0.62) -ESTALE: a drawing present to a screen not the one this
@@ -1388,35 +1435,61 @@ gpu_call (regs *r)
 	a.in_sync = w[12];
 	a.out_sync = w[13];
 	uint32_t jobs = dev->present.jobs;
+	dev->in_fence = in_fence;		/* (0.63) taken by each job's deps */
 	int ret = v3d_ioctl (dev, f, DRM_IOCTL_RISCOS_PRESENT, &a);
+	dev->in_fence.seq = 0;
 	if (size >= 64 && (w[7] & 16) && dev->present.jobs != jobs)
 	  ((uint32_t *) blk)[15] = pack_fence (dev->present.slot_fence[dev->present.slot]);
 	return ret;
       }
     case 12:				/* (0.62) wait: r2 fence, r3 timeout (cs; 0 polls, -1 for ever) */
       {
-	uint32_t fw = r->r[2], q = fw >> 29;
-	if (!fw)
-	  return 0;
-	if (q >= V3D_NQ)
-	  return -V3D_EINVAL;
-	/* the job's whole number, from the queue's last finished one: the
-	   29 bits compared wrapping, as V3DRender's own waits */
-	uint32_t c = dev->completed[q];
-	int32_t d = (int32_t) ((c - (fw & 0x1FFFFFFFu)) << 3) >> 3;
-	struct v3d_fence fc = { q, c - (uint32_t) d };
-	if (d >= 0 || !fc.seq)		/* done: lost to a reset? */
-	  return fc.seq && dev->lost[q] == fc.seq ? -V3D_EIO : 0;
-	int32_t cs = (int32_t) r->r[3];
-	int64_t deadline = cs < 0 ? INT64_MAX : v3d_now_ns () + (int64_t) cs * 10000000;
-	dev->stats.risc3d_waits++;
-	int ret = v3d_wait_fences_carry_on (dev, f, &fc, 1, deadline);
-	if (ret == -V3D_ETIME)
+	struct v3d_fence fc;
+	int ret = unpack_fence (r->r[2], &fc);
+	if (!ret && fc.seq)
 	  {
-	    dev->stats.risc3d_wait_timeouts++;
-	    return -V3D_ETIMEDOUT;
+	    int32_t cs = (int32_t) r->r[3];
+	    int64_t deadline = cs < 0 ? INT64_MAX : v3d_now_ns () + (int64_t) cs * 10000000;
+	    dev->stats.risc3d_waits++;
+	    ret = v3d_wait_fences_carry_on (dev, f, &fc, 1, deadline);
+	    if (ret == -V3D_ETIME)
+	      {
+		dev->stats.risc3d_wait_timeouts++;
+		ret = -V3D_ETIMEDOUT;
+	      }
+	    else if (!ret && dev->lost[fc.q] == fc.seq)
+	      ret = -V3D_EIO;
 	  }
-	return !ret && dev->lost[q] == fc.seq ? -V3D_EIO : ret;
+	/* (0.63) as at the end of every request of the file (v3d_ioctl):
+	   its cached and imported buffers that jobs wrote are invalidated
+	   before it returns, for the CPU to read. 0.62 left them to its
+	   next request. */
+	if (dev->files[f].nstale || dev->retired)
+	  {
+	    v3d_service (dev);
+	    v3d_file_caches (dev, f, 1);
+	  }
+	return ret;
+      }
+    case 15:				/* (0.63) CPURead: r2 address, r3 length */
+      {
+	/* The CPU is about to read bytes the GPU wrote: clean and
+	   invalidate them by address, which reaches every core's caches
+	   (MWC workers too); the whole-cache operation would be this
+	   core's only. Every page must be mapped in the caller's context. */
+	uintptr_t p = r->r[2];
+	uint32_t n = r->r[3];
+	if (!n)
+	  return 0;
+	if (p + n < p)
+	  return -V3D_EINVAL;
+	for (uintptr_t pg = p & ~4095u; pg < p + n && pg >= (p & ~4095u); pg += 4096)
+	  if (!plat_virt_pa (pg))
+	    return -V3D_EINVAL;
+	dev->stats.cpu_reads++;
+	dev->stats.cpu_read_kb += (n + 1023) >> 10;
+	plat_cache_inval_shared ((const void *) p, n);
+	return 0;
       }
     case 14:				/* (0.62) release: r2 = RISC3D_Import's handle */
       {
@@ -1501,6 +1574,7 @@ driver_call (regs *r)
     case 12:				/* (0.62) wait (RISC3D 0.17, flags bit 9) */
     case 13:				/* (0.62) caps */
     case 14:				/* (0.62) release */
+    case 15:				/* (0.63) CPURead (RISC3D 0.18, flags bit 10) */
       r->r[0] = (unsigned) gpu_call (r);
       return 0;
     case 5:				/* (0.28) desktop 2D (RISC3D 0.10, flags bit 4) */
@@ -2389,6 +2463,7 @@ mod_command (int index, const char *tail, int argc)
 	      dev->stats.nested_eintr = 0;
 	      dev->stats.risc3d_waits = dev->stats.risc3d_wait_timeouts = 0;	/* (0.62) */
 	      dev->stats.stale_presents = 0;
+	      dev->stats.cpu_reads = dev->stats.cpu_read_kb = 0;	/* (0.63) */
 	      dev->stats.pub_held = dev->stats.pub_shared_invals = 0;	/* (0.59) */
 	      plat_irq_restore (st);
 	      requests_zero ();			/* (0.57) */

@@ -371,6 +371,21 @@ With `*V3DRender sleep on` or RISC3D reason 8 key `sleep` = 1 (0.53; off by defa
 - **(0.58) A wait inside another's UpCall:** if MWC (or anything) makes a V3DRender wait on the same file while a wait of that file is inside its UpCall 6, and the work isn't done, it ends at once with EINTR, so it can't hold the outer wait. libdrm asks again.
 - **Never sleep:** V3DRender's own waits (PRESENT's slots, job slots, closing, the desktop's 2D). They are mid-operation.
 
+## RISC3D: IN_FENCE and reason 15, CPURead (0.63, RISC3D 0.18)
+
+From `2026-12-20-risc3d-in-fence-settled-cpuread-0.18.md`. V3DRender registers with flags bit 10 (flags 2041).
+
+- **Fences are GPU-wide.** A fence is `queue << 29 | job & 0x1FFFFFFF`, and job numbers are the GPU's, one counter per queue, not a file's. So any file can wait on any file's fence (reason 12), or present after it (IN_FENCE). A fence for a job not yet given out is -EINVAL.
+- **Present flag 32, `IN_FENCE`:** `in_sync` (word 12) is then a fence, not a sync object.
+  - Every job of the present depends on it on the GPU: the scheduler holds them until the fence's queue reaches it, whichever queue that is. The module doesn't wait, and never gives -EBUSY for it.
+  - Fence 0: nothing to wait for.
+  - A fence whose job a reset lost (the last lost on its queue): -EIO, and nothing is presented.
+- **Reason 15, CPURead:** r1 file, r2 address, r3 length → r0 = 0, or -EINVAL if any page of the range isn't mapped in the caller's context (OS_Memory 65), or the range wraps.
+  - It cleans and invalidates the range by address. That reaches every core's caches, MWC workers' included; the whole-cache operation would be this core's only.
+  - It's for bytes the GPU wrote that the CPU is about to read, after a wait has seen the fence pass.
+- **Reason 12, wait (fixed in 0.63):** like every request of the file, it now invalidates the file's cached and imported buffers that jobs wrote before it returns. 0.62 left them to the file's next request.
+- **Caps:** present_flags 0x3E (32 added); features 0x1BE: bit 7 IN_FENCE and GPU-wide fences, bit 8 CPURead.
+
 ## RISC3D reasons 12–14: wait, caps and release; present's new flags (0.62, RISC3D 0.17)
 
 RISC3D 0.17 (`2026-12-20-risc3d-0.17-unified-spec.md`) adds `RISC3D_Wait` (&5AF8D), `RISC3D_GPUCaps` (&5AF8E) and `RISC3D_Release` (&5AF8F), so a program presents, waits and frees memory through RISC3D alone. V3DRender registers with flags bit 9 (flags 1017). As for 9–11, r1 is the file, and the result is 0 or a negative Linux errno in r0, with V clear.

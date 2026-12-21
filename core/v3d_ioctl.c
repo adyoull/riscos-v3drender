@@ -486,6 +486,8 @@ add_syncobj_dep (struct v3d_dev *v3d, int f, struct v3d_job *job, uint32_t handl
   struct v3d_syncobj *s = lookup_syncobj (v3d, f, handle);
   if (s && s->has_fence)
     add_dep (job, s->f);
+  if (v3d->in_fence.seq)		/* (0.63) a present's IN_FENCE */
+    add_dep (job, v3d->in_fence);
 }
 
 /* v3d_lookup_bos: the BOs a job uses, with references */

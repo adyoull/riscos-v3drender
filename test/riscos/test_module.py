@@ -626,14 +626,14 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 62 and out[8] != 0, "version 0.62, statistics in r8")
+    check(out[0] == 63 and out[8] != 0, "version 0.63, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
 
     # RISC3D: registered as a DRM device; its calls open, describe, close
     d = m.risc3d
-    check(d is not None and d["flags"] == 1017 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
+    check(d is not None and d["flags"] == 2041 and d["ioctl"] == 0x5AFC3 and d["drm"] == "v3d"
           and "RISC3D_Register" in m.swi_lookups,
           "registered with RISC3D as a DRM device (%s)" % d)
     if d:
@@ -1763,9 +1763,9 @@ def test_031_present(data):
     check(d is not None and d["flags"] & 256, "(0.61) registered with flags bit 8")
     BLK = A + 0x400
 
-    def present9(layout=0, flags=0, count=2, pitch=2560, size=64, pitch2=0, handle=None, fence=0x5A5A5A5A):
+    def present9(layout=0, flags=0, count=2, pitch=2560, size=64, pitch2=0, handle=None, fence=0x5A5A5A5A, in_sync=0):
         m.uc.mem_write(BLK, struct.pack("<16I", size, h if handle is None else handle, 0x34324241, layout,
-                                        pitch, 640, 480, flags, 0, 0, count, RECTS, 0, 0, pitch2, fence))
+                                        pitch, 640, 480, flags, 0, 0, count, RECTS, in_sync, 0, pitch2, fence))
         o, v, _ = m.call(d["entry"], {0: 9, 1: f, 2: BLK, 12: d["r12"]})
         check(not v, "(0.61) reason 9 returns with V clear")
         return o[0] - (1 << 32) if o[0] & 0x80000000 else o[0]
@@ -1777,7 +1777,7 @@ def test_031_present(data):
     check(present9(flags=1) == -95, "(0.61) reason 9: vsync, -EOPNOTSUPP")
     check(present9(layout=3) == -22, "(0.61) reason 9: a VC4 layout, -EINVAL")
     check(present9(flags=4) == -22, "(0.61) reason 9: bilinear without scale, -EINVAL")
-    check(present9(flags=32) == -22, "(0.62) reason 9: an unknown flag, -EINVAL")
+    check(present9(flags=64) == -22, "(0.63) reason 9: an unknown flag, -EINVAL")
     n = len(m.started)
     check(present9(flags=8) == 0 and m.word(BLK + 60) == 0
           and len([s2 for s2 in m.started[n:] if s2[0] == "render"]) <= 1,
@@ -1793,6 +1793,14 @@ def test_031_present(data):
         check(not v, "(0.62) reason 12 returns with V clear")
         return o[0] - (1 << 32) if o[0] & 0x80000000 else o[0]
     check(wait12(fence, 0) == -110, "(0.62) reason 12: not done yet, a poll gives -ETIMEDOUT")
+    # (0.63) IN_FENCE (32): in_sync is a fence
+    check(present9(flags=32 | 16, in_sync=fence) == 0 and m.word(BLK + 60) >> 29 == 1,
+          "(0.63) reason 9: IN_FENCE on a fence not yet passed is taken (queue order), with its own fence")
+    fence2 = m.word(BLK + 60)
+    check(present9(flags=32, in_sync=0) == 0, "(0.63) reason 9: IN_FENCE 0, nothing to wait for")
+    check(present9(flags=32, in_sync=(fence2 + 1000) & 0xFFFFFFFF) == -22, "(0.63) reason 9: IN_FENCE from the future, -EINVAL")
+    check(present9(flags=32, in_sync=7 << 29 | 1) == -22, "(0.63) reason 9: IN_FENCE on no such queue, -EINVAL")
+    check(wait12((fence2 + 1000) & 0xFFFFFFFF, 0) == -22, "(0.63) reason 12: a fence from the future, -EINVAL")
     check(wait12(0, 0) == 0, "(0.62) reason 12: fence 0 is done")
     check(wait12(7 << 29 | 1, 0) == -22, "(0.62) reason 12: no such queue, -EINVAL")
     check(wait12(fence, 0, file=99) == -22, "(0.62) reason 12: not a file, -EINVAL")
@@ -1804,12 +1812,31 @@ def test_031_present(data):
             break
     check(got == 0, "(0.62) reason 12: done once its jobs finish")
     check(wait12(fence, -1) == 0, "(0.62) reason 12: for ever, when done, returns at once")
+    got = None
+    for _ in range(12):
+        got = wait12(fence2, 0)
+        if got == 0:
+            break
+        m.finish(R["INT_FRDONE"])
+    check(got == 0, "(0.63) reason 12: the IN_FENCE present's own fence passes once its jobs finish")
+    check(present9(flags=32, in_sync=fence2) == 0, "(0.63) reason 9: IN_FENCE on a fence already passed")
+    # (0.63) reason 15: RISC3D_CPURead
+    def cpuread(addr, n):
+        o, v, _ = m.call(d["entry"], {0: 15, 1: f, 2: addr, 3: n, 12: d["r12"]})
+        check(not v, "(0.63) reason 15 returns with V clear")
+        return o[0] - (1 << 32) if o[0] & 0x80000000 else o[0]
+    m.uc.mem_map(0x49000000, 0x10000)
+    m.user_mem = um = (0x49000000, 0x10000)
+    check(cpuread(um[0] + 100, 9000) == 0, "(0.63) reason 15: a mapped range is invalidated")
+    check(cpuread(um[0], 0) == 0, "(0.63) reason 15: 0 bytes")
+    check(cpuread(um[0] + um[1] - 4096, 8192) == -22, "(0.63) reason 15: running off the mapped memory, -EINVAL")
+    check(cpuread(0xFFFFF000, 0x2000) == -22, "(0.63) reason 15: wrapping, -EINVAL")
     # (0.62) reason 13: struct r3d_gpu_caps
     CAPS = A + 0x600
     m.uc.mem_write(CAPS, b"\xEE" * 48)
     o, v, _ = m.call(d["entry"], {0: 13, 1: 0, 2: CAPS, 3: 48, 12: d["r12"]})
     caps = struct.unpack("<10I", bytes(m.uc.mem_read(CAPS, 40)))
-    check(not v and o[0] == 0 and o[2] == 40 and caps == (40, 7, 0x1F, 0x1E, 0x10001, 1, 1, 4096, 0x3E, 256)
+    check(not v and o[0] == 0 and o[2] == 40 and caps == (40, 7, 0x1F, 0x3E, 0x10001, 1, 1, 4096, 0x1BE, 256)
           and m.word(CAPS + 40) == 0xEEEEEEEE, "(0.62) reason 13: the caps, no file needed: %s" % (caps,))
     m.uc.mem_write(CAPS, b"\xEE" * 48)
     o, v, _ = m.call(d["entry"], {0: 13, 1: f, 2: CAPS, 3: 14, 12: d["r12"]})
@@ -1828,7 +1855,7 @@ def test_031_present(data):
     check(present9(handle=77) == -2, "(0.61) reason 9: a bad handle, -ENOENT")
     m.output = ""
     mod.command("V3DRender")
-    check("Presents:              9 (" in m.output and "refused:" in m.output,
+    check("Presents:              12 (" in m.output and "refused:" in m.output,
           "(0.31) *V3DRender shows them:\n%s" % [l for l in m.output.splitlines() if "resent" in l or "refused" in l])
     # (0.42) *V3DRender presents: each asked for, oldest first
     m.output = ""
@@ -2564,7 +2591,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.62: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.63: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])
