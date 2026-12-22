@@ -21,6 +21,8 @@ int plat_pages_claim (struct v3d_dev *v3d, uint32_t first, uint32_t n, int cache
 uint64_t plat_virt_pa (uintptr_t va);
 void plat_cache_clean (const void *p, uint32_t bytes);
 void plat_cache_inval (const void *p, uint32_t bytes);	/* (0.14: clean and invalidate) */
+/* (0.66) `rows` pieces of `bytes`, `stride` apart, cleaned */
+void plat_cache_clean_rows (const void *p, uint32_t bytes, uint32_t stride, uint32_t rows);
 void plat_pages_release (struct v3d_dev *v3d, uint32_t first, uint32_t n);
 /* (0.39) make the area's segment seg (its CPU address in seg_base[seg],
    its pages in seg_pages[seg]; -1 if RISC OS won't), or give it back
@@ -48,7 +50,10 @@ void plat_irq_restore (unsigned state);
    with EINTR (sleep on) or the wait simply carries on (sleep off) */
 int plat_sleep (volatile uint32_t *word, int ends);
 void plat_wake (void);
-void plat_wait (void);			/* until an interrupt, or a moment */
+/* until an interrupt, or a moment. (0.66) Not at all if *events isn't
+   `seen` any more: looked at with interrupts off, so an interrupt since
+   the caller looked is never slept through (0: no such word) */
+void plat_wait (const volatile uint32_t *events, uint32_t seen);
 void *plat_alloc (size_t bytes);	/* zeroed; not with interrupts off */
 void plat_free (void *p);
 void plat_log (struct v3d_dev *v3d, const char *msg, uint32_t value);

@@ -535,6 +535,7 @@ v3d_irq (struct v3d_dev *v3d)
   if (!handled)
     v3d->stats.irqs_empty++;
   v3d_pump (v3d);
+  v3d->events++;			/* (0.66) plat_wait looks */
   return handled;
 }
 
@@ -694,7 +695,7 @@ v3d_job_progressing (struct v3d_dev *v3d, struct v3d_job *job)
 
 /* the page table entries for a BO (v3d_mmu_insert_ptes): 4 KB pages,
    64 KB big pages or 1 MB super pages where the memory allows */
-void v3d_mmu_insert_ptes (struct v3d_dev *v3d, int bo);
+int v3d_mmu_insert_ptes (struct v3d_dev *v3d, int bo);
 void v3d_mmu_remove_ptes (struct v3d_dev *v3d, int bo);
 
 static int
@@ -704,15 +705,24 @@ v3d_mmu_is_aligned (uint32_t page, uint32_t page_address, uint32_t alignment)
   return (page & m) == 0 && (page_address & m) == 0;
 }
 
-void
+int
 v3d_mmu_insert_ptes (struct v3d_dev *v3d, int bo)
 {
+  int bad = 0;
   struct v3d_bo *b = &v3d->bos[bo];
   uint32_t page = b->first, end = b->first + b->npages;
   while (page < end)
     {
       /* a run of pages whose physical addresses follow on */
       uint32_t pfn = (uint32_t) (v3d_bo_page_pa (v3d, bo, page - b->first) >> V3D_MMU_PAGE_SHIFT);
+      if (!pfn)
+	{
+	  /* (0.66) no physical address (it could not be found): the GPU must
+	     not be pointed at address 0. An access there is an MMU error. */
+	  v3d->pt[page++] = 0;
+	  bad = -1;
+	  continue;
+	}
       uint32_t run = 1;
       while (page + run < end
 	     && (uint32_t) (v3d_bo_page_pa (v3d, bo, page + run - b->first) >> V3D_MMU_PAGE_SHIFT)
@@ -741,6 +751,7 @@ v3d_mmu_insert_ptes (struct v3d_dev *v3d, int bo)
     }
   plat_barrier ();
   v3d_mmu_flush_all (v3d);
+  return bad;
 }
 
 void

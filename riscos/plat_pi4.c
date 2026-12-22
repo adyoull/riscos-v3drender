@@ -885,10 +885,41 @@ pi4_cache_threshold (void)
   return armop_clean_all ? cache_threshold : 0;
 }
 
+/* (0.66) The whole-cache ARMops work by set and way: this core's L1 and
+   the shared L2, not another core's L1. With MWC loaded, a program's
+   threads run on the other cores, and what one has just written may be
+   only there. Maintenance by address reaches every core. pi4_cache_mode
+   (*V3DRender cache): 0 by address while MWC is loaded, whole when it
+   isn't; 1 whole, 2 by address, always. */
+int pi4_cache_mode, pi4_mwc;
+
+static int
+cache_whole (uint32_t bytes)
+{
+  return armop_clean_all && bytes >= cache_threshold
+    && (pi4_cache_mode == 1 || (pi4_cache_mode == 0 && !pi4_mwc));
+}
+
+void cache_clean_rows (const void *start, uint32_t bytes, uint32_t stride, uint32_t rows);
+
+void
+plat_cache_clean_rows (const void *p, uint32_t bytes, uint32_t stride, uint32_t rows)
+{
+  if (cache_whole (bytes * rows))
+    {
+      armop_clean_all ();
+      pi4_cache_whole++;
+      return;
+    }
+  if (rows > 1 && stride - bytes < 128)	/* (all but touching: one piece) */
+    bytes += (rows - 1) * stride, rows = 1;
+  cache_clean_rows (p, bytes, stride, rows);
+}
+
 void
 plat_cache_clean (const void *p, uint32_t bytes)
 {
-  if (armop_clean_all && bytes >= cache_threshold)
+  if (cache_whole (bytes))
     {
       armop_clean_all ();
       pi4_cache_whole++;
@@ -905,7 +936,7 @@ plat_cache_clean (const void *p, uint32_t bytes)
 void
 plat_cache_inval (const void *p, uint32_t bytes)
 {
-  if (armop_clean_inval_all && bytes >= cache_threshold)
+  if (cache_whole (bytes))
     {
       armop_clean_inval_all ();
       pi4_cache_whole++;
@@ -1217,8 +1248,12 @@ pi4_pt_pa (void)
    status instead */
 struct v3d_dev *pi4_poll;
 
+/* (0.66) Looked at and slept on with interrupts off: a WFI ends when an
+   interrupt is waiting even so, and it is taken just after. 0.65 turned
+   them on first, and one taken between the caller's look and the WFI
+   was slept through, until the next (the ticker's, up to 10 ms). */
 void
-plat_wait (void)
+plat_wait (const volatile uint32_t *events, uint32_t seen)
 {
   if (pi4_poll)
     {
@@ -1228,9 +1263,9 @@ plat_wait (void)
       return;
     }
   unsigned s = plat_irq_off ();
-  __asm__ volatile ("cpsie i" ::: "memory");
-  if (!pi4_no_wfi)
+  if (!pi4_no_wfi && (!events || *events == seen))
     __asm__ volatile ("dsb sy\n\twfi" ::: "memory");
+  __asm__ volatile ("cpsie i\n\tisb" ::: "memory");
   if (s & 0x80)
     __asm__ volatile ("cpsid i" ::: "memory");
 }

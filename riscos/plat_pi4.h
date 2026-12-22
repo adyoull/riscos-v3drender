@@ -42,6 +42,7 @@ oserror *pi4_arm_health (uint32_t *measured_hz, uint32_t *temp_mc, uint32_t *tem
 void pi4_cache_init (void);		/* (0.15) the kernel's whole-cache ARMops */
 uint32_t pi4_cache_threshold (void);	/* 0: line by line only */
 extern uint32_t pi4_cache_whole;
+extern int pi4_cache_mode, pi4_mwc;	/* (0.66) */
 
 #define PI4_LOG 8
 struct pi4_log { const char *msg; uint32_t value; };

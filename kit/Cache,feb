@@ -1,0 +1,7 @@
+| (0.66) What presents of a frame in the program's own memory cost, and
+| whether one drawn on another core (MWC) reaches the screen whole. Needs
+| RISC3D 0.17 or later and a 32 bpp screen. Loads this kit's V3DRender
+| 0.66, runs CacheTest into CacheResults, and writes over part of the
+| screen.
+RMEnsure V3DRender 0.66 RMLoad <Obey$Dir>.V3DRender
+<Obey$Dir>.CacheTest -o <Obey$Dir>.CacheResults

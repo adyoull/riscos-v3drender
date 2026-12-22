@@ -220,12 +220,15 @@ v3d_wr (struct v3d_dev *v, int bank, uint32_t off, uint32_t val)
     }
 }
 
+void plat_cache_clean_rows (const void *p, uint32_t n, uint32_t s, uint32_t r) { (void) p; (void) n; (void) s; (void) r; }
 int plat_sleep (volatile uint32_t *w, int e) { (void) w; (void) e; return 0; }
 void plat_wake (void) { }
 
 void
-plat_wait (void)
+plat_wait (const volatile uint32_t *events, uint32_t seen)
 {
+  if (events && *events != seen)
+    return;
   time_cs++;
   if (busy[V3D_BIN] && oom_pending)
     {
@@ -300,7 +303,7 @@ sys_ioctl (int file, uint32_t request, void *arg, const char **err)
 
 unsigned now_cs (void) { return time_cs; }
 /* (0.59) the GPU moves on; and the callback the interrupt asks for on the Pi */
-void sys_gpu_runs (void) { plat_wait (); if (dev->pub_due) v3d_service (dev); }
+void sys_gpu_runs (void) { plat_wait (0, 0); if (dev->pub_due) v3d_service (dev); }
 
 const uint32_t *
 sys_stats (void)

@@ -67,7 +67,7 @@ pub_done (struct v3d_dev *v3d, int q, uint32_t seq)
 static int
 needs_shared_caches (struct v3d_dev *v3d, const struct v3d_job *job)
 {
-  for (uint32_t i = 0; i < job->nbos; i++)
+  for (uint32_t i = 0; i < job->nbos && i < job->nwritten; i++)
     {
       const struct v3d_bo *b = &v3d->bos[job->bos[i]];
       if (v3d_bo_cpu_cached (b) && !b->no_cpu_reads && !b->task_local && b->file >= 0
@@ -290,13 +290,19 @@ v3d_job_alloc (struct v3d_dev *v3d)
 	{
 	  memset (job, 0, sizeof *job);
 	  job->file = -1;
+	  job->nwritten = ~0u;		/* (0.66) all of its BOs, unless told */
 	  return job;
 	}
-      /* all in use: wait for some to finish */
+      /* all in use: wait for some to finish. (0.66) Finished ones are
+	 taken back before asking whether any are left to wait for: if
+	 the last finished just then, the submit failed */
+      uint32_t seen = v3d->events;
+      v3d_service (v3d);
+      if (v3d->free_jobs || v3d->retired)
+	continue;
       if (v3d_idle (v3d))
 	return 0;			/* (can't happen) */
-      v3d_service (v3d);
-      plat_wait ();
+      plat_wait (&v3d->events, seen);
     }
 }
 
@@ -323,7 +329,9 @@ release_job (struct v3d_dev *v3d, struct v3d_job *job)
       /* (0.11) the CPU's copy of a cached or imported BO is invalidated
 	 before its file next sees it (v3d_file_caches, in its context) */
       struct v3d_bo *b = &v3d->bos[job->bos[i]];
-      if (v3d_bo_cpu_cached (b) && b->no_cpu_reads)
+      if (v3d_bo_cpu_cached (b) && i >= job->nwritten)
+	v3d->stats.read_only_skips++;	/* (0.66) unchanged by this job */
+      else if (v3d_bo_cpu_cached (b) && b->no_cpu_reads)
 	v3d->stats.cache_skipped++;	/* (0.40) promised */
       else if (v3d_bo_cpu_cached (b) && !b->stale && b->file >= 0
 	  && v3d->files[b->file].used)
@@ -429,6 +437,44 @@ v3d_cancel_all (struct v3d_dev *v3d)
       }
   plat_irq_restore (s);
   v3d_service (v3d);			/* lets go of their buffers */
+}
+
+/* (0.66) A program's jobs ended, others' left alone: the waiting ones
+   aren't run (each is passed over when its turn comes), a running one is
+   ended by a reset, as a hung one is. For imported memory that must go
+   back while a long job still uses it. Interrupts on. */
+void
+v3d_end_file_jobs (struct v3d_dev *v3d, int f)
+{
+  int running = 0;
+  unsigned s = plat_irq_off ();
+  for (int q = 0; q < V3D_NQ; q++)
+    {
+      for (struct v3d_job *job = v3d->head[q]; job; job = job->next)
+	if (job->file == f)
+	  job->skip = 1;
+      if (q < V3D_HW_QUEUES && v3d->active[q] && v3d->active[q]->file == f)
+	{
+	  v3d->active[q]->guilty = 1;
+	  running = 1;
+	}
+    }
+  plat_irq_restore (s);
+  if (running)
+    v3d_gpu_reset_now (v3d);
+}
+
+/* (0.66) The waiting jobs that hold a BO aren't run. */
+void
+v3d_end_bo_jobs (struct v3d_dev *v3d, int bo)
+{
+  unsigned s = plat_irq_off ();
+  for (int q = 0; q < V3D_NQ; q++)
+    for (struct v3d_job *job = v3d->head[q]; job; job = job->next)
+      for (uint32_t i = 0; i < job->nbos; i++)
+	if (job->bos[i] == bo)
+	  job->skip = 1;
+  plat_irq_restore (s);
 }
 
 /* With interrupts on, at each call into the driver. */
@@ -593,8 +639,10 @@ wait_fences (struct v3d_dev *v3d, int file, const struct v3d_fence *f, int n,
   int may_sleep = file >= 0 && file < V3D_MAX_FILES;
   int ends = v3d->sleep_on && !carry_on;
   int slot = may_sleep ? sleep_slot (v3d, file) : 0;
+  uint32_t opened = may_sleep ? v3d->opened[file] : 0;
   for (;;)
     {
+      uint32_t seen = v3d->events;	/* (0.66) before looking */
       v3d_service (v3d);
       /* (0.52) marked before looking, so a job finishing from here on
 	 sets the word */
@@ -629,6 +677,13 @@ wait_fences (struct v3d_dev *v3d, int file, const struct v3d_fence *f, int n,
 	  v3d->stats.sleeps_asked++;
 	  v3d->in_upcall[file]++;
 	  int taken = plat_sleep (&v3d->poll[file][slot], ends);
+	  if (v3d->opened[file] != opened)
+	    {
+	      /* (0.66) the file was closed in there (and perhaps opened by
+		 another program): nothing of it is this wait's any more */
+	      v3d->wait_ns += plat_time_ns () - t;
+	      return -V3D_EINVAL;
+	    }
 	  v3d->in_upcall[file]--;
 	  if (taken)
 	    {
@@ -652,7 +707,7 @@ wait_fences (struct v3d_dev *v3d, int file, const struct v3d_fence *f, int n,
 	      /* (0.56) sleep off: the wait carries on here */
 	    }
 	}
-      plat_wait ();
+      plat_wait (&v3d->events, seen);
       v3d->wait_ns += plat_time_ns () - t;
     }
 }

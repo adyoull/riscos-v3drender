@@ -105,8 +105,9 @@ ${T}gcc $AC -Iinclude -Ikit/src -Icore -static $UL -o out/obj/v3djob.elf kit/src
 ${T}strip out/obj/v3djob.elf
 "${RISCOS_TOOLCHAIN}/bin/elf2aif" -e out/obj/v3djob.elf "out/obj/V3DJob,ff8" > /dev/null
 # (0.64) YUVTest (YUV presents through RISC3D, checked on the screen) and
-# TFUProbe (finds the TFU's YUV input types)
-for p in yuvtest:YUVTest tfuprobe:TFUProbe; do
+# TFUProbe (finds the TFU's YUV input types); (0.66) CacheTest, which needs
+# riscos-unixlib 5.0.3.13 or later (pthread_mwc_default_np)
+for p in yuvtest:YUVTest tfuprobe:TFUProbe cachetest:CacheTest; do
   ${T}gcc $AC -Iinclude -Ikit/src -Icore -static $UL -o out/obj/${p%%:*}.elf kit/src/${p%%:*}.c \
     kit/src/v3djob_riscos.c -lm
   ${T}strip out/obj/${p%%:*}.elf
@@ -117,6 +118,6 @@ done
 cp "out/V3DRender,ffa" out/obj/
 python3 tools/mkkit.py out/V3DRenderTest.zip V3DRenderTest kit/ReadMe,fff kit/Check,feb \
   kit/HangTest,feb kit/Replay,feb kit/Scale,feb kit/BOFrag,feb kit/V3DCheck,fd1 kit/Desk2D,feb kit/Draw2D,fd1 kit/Time2D,feb kit/Time2DProg,fd1 "out/obj/V3DJob,ff8" "out/obj/V3DRender,ffa" \
-  "kit/RISC3D,ffa" "kit/MesaJob,ffd" "out/obj/YUVTest,ff8" "out/obj/TFUProbe,ff8" kit/YUV,feb
+  "kit/RISC3D,ffa" "kit/MesaJob,ffd" "out/obj/YUVTest,ff8" "out/obj/TFUProbe,ff8" kit/YUV,feb "out/obj/CacheTest,ff8" kit/Cache,feb
 ls -la "out/V3DRender,ffa" out/V3DRenderTest.zip
 # (delivered kits are numbered: V3DRenderTest-2.zip was 0.02's)

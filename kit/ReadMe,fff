@@ -1,3 +1,12 @@
+V3DRender 0.66: kit 68
+======================
+Kit 67's tests, loading 0.66, and one more:
+- Cache: CacheTest, presents of a frame in the program's own memory: what
+  the cache cleaning costs, whether a frame drawn on another core (MWC)
+  reaches the screen whole, and how long 2,000 small presents take to be
+  waited for. Needs RISC3D 0.17 and, for the second, a 32 bpp screen and
+  MWC. The results go to CacheResults.
+
 V3DRender 0.65: kit 67
 ======================
 Kit 66's tests, loading 0.65. YUVTest also checks a 426x240 picture

@@ -17,7 +17,7 @@
    Copyright (c) 2026 Andrew Youll */
 #include "v3d.h"
 
-void v3d_mmu_insert_ptes (struct v3d_dev *v3d, int bo);
+int v3d_mmu_insert_ptes (struct v3d_dev *v3d, int bo);
 void v3d_mmu_remove_ptes (struct v3d_dev *v3d, int bo);
 
 static int
@@ -807,7 +807,12 @@ v3d_bo_create_cached (struct v3d_dev *v3d, uint32_t bytes, int cached, int *bo_o
   if (cached)
     plat_cache_clean (v3d_bo_cpu (v3d, bo), n * V3D_PAGE);	/* the zeroes, to memory */
   uint64_t t2 = plat_time_ns ();
-  v3d_mmu_insert_ptes (v3d, bo);
+  if (v3d_mmu_insert_ptes (v3d, bo))
+    {
+      v3d_bo_put (v3d, bo);		/* (0.66) a page with no address: refused */
+      v3d_bo_refused (v3d, V3D_REFUSED_MEMORY, bytes);
+      return -V3D_ENOMEM;
+    }
   v3d->stats.zero_ns += t2 - t1;
   v3d->stats.create_ns += plat_time_ns () - t0;
   *bo_out = bo;
@@ -829,12 +834,6 @@ v3d_bo_import (struct v3d_dev *v3d, uintptr_t cpu, uint32_t bytes, int *bo_out)
   uint64_t *pa = plat_alloc (n * sizeof *pa);
   if (!pa)
     return -V3D_ENOMEM;
-  for (uint32_t i = 0; i < n; i++)
-    if (!(pa[i] = plat_virt_pa (cpu + i * V3D_PAGE)))
-      {
-	plat_free (pa);
-	return -V3D_EFAULT;
-      }
   int bo = v3d_bo_slot (v3d);
   if (!bo || !find_place (v3d, n, &first, 0))
     {
@@ -842,6 +841,15 @@ v3d_bo_import (struct v3d_dev *v3d, uintptr_t cpu, uint32_t bytes, int *bo_out)
       return -V3D_ENOMEM;
     }
   unpool_range (v3d, first, n);
+  /* (0.66) looked up last: the calls above may claim or give back memory,
+     and RISC OS may move this memory's pages then, before the BO is where
+     v3d_pages_moved would find it */
+  for (uint32_t i = 0; i < n; i++)
+    if (!(pa[i] = plat_virt_pa (cpu + i * V3D_PAGE)))
+      {
+	plat_free (pa);
+	return -V3D_EFAULT;
+      }
   mark (v3d, first, n, 1);
   struct v3d_bo *b = &v3d->bos[bo];
   memset (b, 0, sizeof *b);
@@ -935,6 +943,18 @@ v3d_bo_cpu_clean (struct v3d_dev *v3d, int bo)
       v3d->stats.cache_ns += plat_time_ns () - t0;
       v3d->stats.cache_cleans++;
     }
+}
+
+/* (0.66) Part of it: `rows` pieces of `bytes`, `stride` apart, from
+   offset `off` (all inside it). For PRESENT, which reads only its
+   rectangles. */
+void
+v3d_bo_cpu_clean_rows (struct v3d_dev *v3d, int bo, uint32_t off, uint32_t bytes,
+		       uint32_t stride, uint32_t rows)
+{
+  uint64_t t0 = plat_time_ns ();
+  plat_cache_clean_rows ((const uint8_t *) v3d_bo_cpu (v3d, bo) + off, bytes, stride, rows);
+  v3d->stats.cache_ns += plat_time_ns () - t0;
 }
 
 /* (0.15) a job that will write it again is still queued or running */

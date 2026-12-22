@@ -120,6 +120,8 @@ struct v3d_job
   uint16_t *bos;			/* BOs held (references) */
   uint16_t few[V3D_JOB_FEW_BOS];	/* (0.17) bos, when that's enough: no RMA claim */
   uint32_t nbos;
+  uint32_t nwritten;			/* (0.66) it may write bos[0..nwritten-1]; the
+					   rest it only reads: nothing to invalidate */
   uint16_t overflow[V3D_JOB_OVERFLOWS];	/* binner overflow BOs (render jobs) */
   uint32_t noverflow;
 };
@@ -231,6 +233,10 @@ struct v3d_stats
   uint32_t risc3d_waits, risc3d_wait_timeouts, stale_presents, pad6;
   uint32_t cpu_reads, cpu_read_kb;	/* (0.63) RISC3D_CPURead */
   uint32_t yuv_presents, pad7;		/* (0.64) YUV presents (TFU, then present) */
+  /* (0.66) presents of memory the CPU caches: how many were cleaned, and
+     how much, in KB; BOs a job only read, so not invalidated after it */
+  uint32_t present_cleans, present_clean_kb, read_only_skips;
+  uint32_t import_ended;		/* (0.66) files whose jobs were ended to let imported memory go */
 };
 
 /* (0.31) the screen as PRESENT finds it */
@@ -325,7 +331,8 @@ struct v3d_dev
 
   struct v3d_file files[V3D_MAX_FILES];
   struct v3d_fence sync_files[V3D_MAX_SYNC_FILES];
-  uint8_t sync_file_used[V3D_MAX_SYNC_FILES];
+  uint8_t sync_file_used[V3D_MAX_SYNC_FILES];	/* 1 in use; (0.66) 2 its program has gone */
+  int8_t sync_file_file[V3D_MAX_SYNC_FILES];	/* (0.66) the file that made it */
 
   struct v3d_stats stats;
   /* (0.52) sleeping waits (OS_UpCall 6, UnixLib's threads). (0.53) A
@@ -343,6 +350,9 @@ struct v3d_dev
      serve this program's forwarded SWIs; a TaskWindow running another
      task there has another file) */
   uint8_t in_upcall[V3D_MAX_FILES];
+  uint32_t opened[V3D_MAX_FILES];	/* (0.66) times the slot was opened or closed: a wait
+					   that comes back to another program's file ends */
+  volatile uint32_t events;		/* (0.66) GPU interrupts, for plat_wait */
   int sleepers;				/* words marked, all files */
   uint32_t sleep_mask[V3D_MAX_FILES];	/* marked words, a bit each */
   uint8_t sleep_next[V3D_MAX_FILES];
@@ -457,6 +467,8 @@ int v3d_irq (struct v3d_dev *v3d);	/* the interrupt: 1 if it was ours */
 void v3d_reset (struct v3d_dev *v3d);
 void v3d_record_hang (struct v3d_dev *v3d, struct v3d_job *job);
 void v3d_cancel_all (struct v3d_dev *v3d);	/* (0.10) every job ended, the GPU reset */
+void v3d_end_file_jobs (struct v3d_dev *v3d, int f);	/* (0.66) one file's */
+void v3d_end_bo_jobs (struct v3d_dev *v3d, int bo);	/* (0.66) those waiting that hold it */
 /* (0.23) The OS is about to move physical pages (Service_PagesUnsafe):
    1 if any imported BO uses one of them, in which case no job starts
    until v3d_pages_safe, and the running ones have been waited for.
@@ -480,7 +492,7 @@ void v3d_run_job (struct v3d_dev *v3d, struct v3d_job *job);
 int v3d_job_progressing (struct v3d_dev *v3d, struct v3d_job *job);
 void v3d_overflow_supply (struct v3d_dev *v3d);
 const char *v3d_axi_client (uint32_t id);
-void v3d_mmu_insert_ptes (struct v3d_dev *v3d, int bo);
+int v3d_mmu_insert_ptes (struct v3d_dev *v3d, int bo);	/* (0.66) -1: a page with no address */
 void v3d_mmu_remove_ptes (struct v3d_dev *v3d, int bo);
 
 /* v3d_sched.c: queues, fences, sync objects */
@@ -518,6 +530,7 @@ int v3d_bo_import_phys (struct v3d_dev *v3d, uint64_t pa, uint32_t bytes, int *b
 struct drm_riscos_present;
 int v3d_present (struct v3d_dev *v3d, int f, struct drm_riscos_present *args);
 void v3d_present_stop (struct v3d_dev *v3d);	/* waits, closes its file */
+void v3d_present_screen_going (struct v3d_dev *v3d);	/* (0.66) before a mode change */
 
 void v3d_present_files_closed (struct v3d_dev *v3d);	/* (*V3DReset all) */
 uint32_t v3d_present_rcl (uint8_t *cl, uint32_t cap, uint32_t tile_list,
@@ -586,6 +599,8 @@ uint32_t v3d_2d_rgba (uint32_t pixel, uint32_t bytes_pp);	/* the clear colour */
 uint64_t v3d_bo_page_pa (struct v3d_dev *v3d, int bo, uint32_t i);
 int v3d_bo_at (struct v3d_dev *v3d, uint32_t gpu);	/* the BO holding a GPU address, or 0 */
 void v3d_bo_cpu_clean (struct v3d_dev *v3d, int bo);	/* before a job (0.11) */
+void v3d_bo_cpu_clean_rows (struct v3d_dev *v3d, int bo, uint32_t off, uint32_t bytes,
+			    uint32_t stride, uint32_t rows);	/* (0.66) part of it */
 /* invalidates its stale BOs: (0.59) caller 1 from the file's own
    request (memory in the application slot too, if the program calling
    is the file's), 0 from anywhere (only memory every task sees, by

@@ -113,10 +113,13 @@ v3d_wr (struct v3d_dev *v3d, int bank, uint32_t off, uint32_t val)
 /* scattered pages: each group of 16 is contiguous, groups reversed; the
    first 1024 pages and the top 2048 (where aligned BOs go, 0.13) are
    contiguous runs, for the super page tests */
+static uint32_t pa_none;	/* (0.66) a page with no physical address (0: none) */
 uint64_t
 plat_page_pa (struct v3d_dev *v3d, uint32_t page)
 {
   (void) v3d;
+  if (pa_none && page == pa_none)
+    return 0;
   if (page < 1024)
     return 0x100000000ull + (uint64_t) page * 4096;
   if (page >= 2048)
@@ -125,11 +128,16 @@ plat_page_pa (struct v3d_dev *v3d, uint32_t page)
   return 0x200000000ull + (uint64_t) ((1000 - g) * 16 + i) * 4096;
 }
 
+static int no_finish, all_at_once, end_in_sleep = -1;	/* (0.66) */
+static uint32_t moving;
 static unsigned cache_cleans, cache_invals, last_cached;
 uint64_t plat_virt_pa (uintptr_t va) { return va ? 0x400000000ull + (va & ~4095ull) : 0; }
 void plat_zero_pages (void *p, uint32_t n) { memset (p, 0, n); }
-void plat_cache_clean (const void *p, uint32_t n) { (void) p; (void) n; cache_cleans++; }
-void plat_cache_inval (const void *p, uint32_t n) { (void) p; (void) n; cache_invals++; }
+static uint64_t clean_bytes, inval_bytes;	/* (0.66) */
+void plat_cache_clean (const void *p, uint32_t n) { (void) p; clean_bytes += n; cache_cleans++; }
+void plat_cache_clean_rows (const void *p, uint32_t n, uint32_t stride, uint32_t rows)
+{ (void) p; (void) stride; clean_bytes += (uint64_t) n * rows; cache_cleans++; }
+void plat_cache_inval (const void *p, uint32_t n) { (void) p; inval_bytes += n; cache_invals++; }
 /* (0.59) published fences */
 static unsigned shared_invals, laters, store64s;
 static int caller_is_owner = 1;
@@ -267,6 +275,17 @@ int
 plat_sleep (volatile uint32_t *word, int ends)
 {
   sleep_calls++;
+  if (end_in_sleep >= 0)
+    {
+      /* (0.66) the program ends here; another opens the GPU */
+      int f = end_in_sleep;
+      end_in_sleep = -1;
+      for (int q = 0; q < V3D_HW_QUEUES; q++)
+	if (busy[q])
+	  sim_finish (q);
+      v3d_close (dev, f);
+      return 0;
+    }
   sleep_ends = ends;
   if (nested_mode)
     {
@@ -282,14 +301,40 @@ plat_sleep (volatile uint32_t *word, int ends)
 }
 void plat_wake (void) { wakes++; }
 
-void
-plat_wait (void)
+static unsigned waits_missed;		/* (0.66) told to sleep after an event it knew of */
+static int wait_seen (const volatile uint32_t *e, uint32_t seen) { return e && *e != seen; }
+static void
+moment (void)
 {
   now_cs++;
+  if (no_finish)
+    regs[V3D_BANK_CORE0][V3D_CLE_CTNCA (V3D_RENDER) / 4] = ++moving;	/* a job that keeps moving */
+  if (all_at_once)
+    {
+      all_at_once = 0;
+      for (int more = 1; more;)
+	{
+	  more = 0;
+	  for (int q = 0; q < V3D_HW_QUEUES; q++)
+	    if (busy[q])
+	      sim_finish (q), more = 1;
+	}
+    }
   if (auto_finish)
     for (int q = 0; q < V3D_HW_QUEUES; q++)
       if (busy[q])
 	sim_finish (q);
+}
+
+void
+plat_wait (const volatile uint32_t *events, uint32_t seen)
+{
+  if (wait_seen (events, seen))
+    {
+      waits_missed++;
+      return;
+    }
+  moment ();
 }
 
 /* ---- tests ---- */
@@ -1340,7 +1385,7 @@ test_many (void)
 				     .bo_handles = (uintptr_t) &b, .bo_handle_count = 1 };
       CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
       if (i % 7 == 0)
-	plat_wait ();
+	moment ();
     }
   struct drm_v3d_wait_bo w = { .handle = b, .timeout_ns = ~0ull };
   CHECK (ioctl_ (f, DRM_IOCTL_V3D_WAIT_BO, &w) == 0);
@@ -2170,7 +2215,7 @@ present_ (int f, struct drm_riscos_present *a)
   if (auto_finish)
     while (!v3d_idle (dev))
       {
-	plat_wait ();
+	moment ();
 	v3d_service (dev);
       }
   return ret;
@@ -2418,7 +2463,7 @@ test_031_present (void)
   auto_finish = 1;
   while (!syncobj_done (f, out))
     {
-      plat_wait ();
+      moment ();
       v3d_service (dev);
     }
   /* many presents: the list buffer's parts taken in turn, each waited for */
@@ -3361,7 +3406,7 @@ test_038_scale (void)
     CHECK (v3d_ioctl (dev, f, old, &q) == 0);
     while (!v3d_idle (dev))
       {
-	plat_wait ();
+	moment ();
 	v3d_service (dev);
       }
     CHECK (pjobs > renders && csd_jobs == jobs);
@@ -3549,6 +3594,284 @@ test_060_import_let_go (void)
   teardown ();
 }
 
+/* (0.66) the review of 0.65: each finding, now right */
+static void
+start_066 (void)
+{
+  setup (42);
+  CHECK (v3d_hw_probe (dev) == 0 && v3d_init (dev) == 0);
+  dev->present_screen = fake_screen;
+  psc = (struct v3d_screen) { 0x3E010000ull, sizeof pscr, 0, 2600, 640, 480, V3D_SCREEN_RGBA8, 0, 0 };
+  psc_ret = 0;
+}
+
+static void
+finish_066 (void)
+{
+  auto_finish = 1;
+  while (!v3d_idle (dev))
+    {
+      moment ();
+      v3d_service (dev);
+    }
+  auto_finish = 0;
+  teardown ();
+}
+
+static void
+test_066_files (void)
+{
+  /* sync files of programs that never closed them: used again */
+  start_066 ();
+  struct drm_syncobj_handle sh = { .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE };
+  int first = 0;
+  for (int n = 0; n < 600; n++)
+    {
+      int f = v3d_open (dev, 1);
+      sh.handle = syncobj (f, 1);
+      CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh) == 0);
+      if (!n)
+	first = sh.fd;
+      v3d_close (dev, f);
+      if (n == 100)
+	{
+	  /* one given to another program still works after its maker went */
+	  int g = v3d_open (dev, 2);
+	  struct drm_riscos_sync_file sf = { .fd = first, .timeout_ms = 0 };
+	  CHECK (ioctl_ (g, DRM_IOCTL_RISCOS_SYNC_FILE_WAIT, &sf) == 0);
+	  v3d_close (dev, g);
+	}
+    }
+  /* a program that is still here keeps its own: 256, then no more */
+  int f = v3d_open (dev, 1), got = 0;
+  sh.handle = syncobj (f, 1);
+  while (got < 300 && ioctl_ (f, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &sh) == 0)
+    got++;
+  CHECK (got == V3D_MAX_SYNC_FILES);
+  v3d_close (dev, f);
+  finish_066 ();
+
+  /* a program that ends inside a wait's UpCall: the next in its slot */
+  start_066 ();
+  f = v3d_open (dev, 1);
+  uint32_t out = syncobj (f, 0);
+  struct drm_v3d_submit_cl s = { .rcl_start = 5, .rcl_end = 6, .out_sync = out };
+  struct drm_syncobj_wait w = { .handles = (uintptr_t) &out, .timeout_nsec = INT64_MAX, .count_handles = 1 };
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  end_in_sleep = f;
+  CHECK (ioctl_ (f, DRM_IOCTL_SYNCOBJ_WAIT, &w) == -V3D_EINVAL);
+  CHECK (dev->in_upcall[f] == 0 && dev->sleepers == 0);
+  dev->in_upcall[f] = 1;			/* killed there: it never came back */
+  int g = v3d_open (dev, 2);
+  CHECK (g == f && dev->in_upcall[g] == 0);
+  out = syncobj (g, 0);
+  s.out_sync = out;
+  CHECK (ioctl_ (g, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  auto_finish = 1;
+  CHECK (ioctl_ (g, DRM_IOCTL_SYNCOBJ_WAIT, &w) == 0);
+  auto_finish = 0;
+  v3d_close (dev, g);
+  finish_066 ();
+}
+
+static void
+test_066_jobs (void)
+{
+  /* imported memory let go of while a long job uses it: the job ended,
+     the other program's not */
+  static uint8_t mem[8192] __attribute__ ((aligned (4096)));
+  for (int round = 0; round < 2; round++)
+    {
+      start_066 ();
+      int f = v3d_open (dev, 1), g = v3d_open (dev, 2);
+      struct drm_riscos_import_memory im = { .address = (uintptr_t) mem, .size = 8192 };
+      CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im) == 0);
+      uint32_t page = dev->bos[dev->files[f].handles[im.handle]].first;
+      struct drm_v3d_submit_cl s = { .rcl_start = 5, .rcl_end = 6,
+				     .bo_handles = (uintptr_t) &im.handle, .bo_handle_count = 1 };
+      CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+      CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+      uint32_t out = syncobj (g, 0);
+      struct drm_v3d_submit_cl o = { .rcl_start = 7, .rcl_end = 8, .out_sync = out };
+      CHECK (ioctl_ (g, DRM_IOCTL_V3D_SUBMIT_CL, &o) == 0);
+      no_finish = 1;
+      uint32_t t0 = now_cs;
+      if (round)
+	v3d_close (dev, f);
+      else
+	{
+	  struct drm_gem_close gc = { .handle = im.handle };
+	  CHECK (ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &gc) == 0);
+	}
+      no_finish = 0;
+      CHECK (now_cs - t0 >= 199 && now_cs - t0 < 210 && resets == 1);
+      CHECK (!dev->pt[page] && dev->stats.import_ended == 1);
+      /* what runs now is the other program's, and it finishes */
+      CHECK (busy[V3D_RENDER] && dev->active[V3D_RENDER]->file == g);
+      sim_finish (V3D_RENDER);
+      CHECK (syncobj_done (g, out) && dev->lost[V3D_RENDER] == dev->completed[V3D_RENDER] - 1);
+      if (!round)
+	v3d_close (dev, f);
+      v3d_close (dev, g);
+      finish_066 ();
+    }
+
+  /* every job in use, and all finish while a submit waits for one */
+  start_066 ();
+  int f = v3d_open (dev, 1);
+  struct drm_v3d_submit_cl s = { .rcl_start = 5, .rcl_end = 6 };
+  for (int n = 0; n < V3D_MAX_JOBS; n++)
+    CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  all_at_once = 1;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  finish_066 ();
+
+  /* a page RISC OS gives no address for: refused, nothing at address 0 */
+  start_066 ();
+  f = v3d_open (dev, 1);
+  uint32_t off, h = bo_new (f, 65536, &off);
+  struct drm_gem_close gc = { .handle = h };
+  CHECK (ioctl_ (f, DRM_IOCTL_GEM_CLOSE, &gc) == 0);
+  pa_none = (off >> 12) + 3;
+  uint32_t used = dev->pages_used;
+  struct drm_v3d_create_bo c = { .size = 65536 };
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_CREATE_BO, &c) == -V3D_ENOMEM && dev->pages_used == used);
+  pa_none = 0;
+  for (uint32_t p = 0; p < area_pages; p++)
+    CHECK (!(dev->pt[p] & (1u << 28)) || (dev->pt[p] & 0xFFFFFF));
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_CREATE_BO, &c) == 0);
+  finish_066 ();
+
+  /* stopped with a job that never ends: a reset before its memory goes */
+  start_066 ();
+  f = v3d_open (dev, 1);
+  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &(struct drm_riscos_import_memory) {
+		 .address = (uintptr_t) mem, .size = 8192 }) == 0);
+  h = 1;
+  s.bo_handles = (uintptr_t) &h;
+  s.bo_handle_count = 1;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0 && ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  no_finish = 1;
+  uint32_t t0 = now_cs;
+  int r0 = resets;
+  teardown ();
+  no_finish = 0;
+  CHECK (resets == r0 + 1 && now_cs - t0 < 110);
+}
+
+static void
+test_066_presents (void)
+{
+  static uint8_t mem[2560 * 480] __attribute__ ((aligned (4096)));
+  /* a cached import: only what the rectangles read is cleaned, once, and
+     nothing is invalidated after */
+  start_066 ();
+  int f = v3d_open (dev, 1);
+  struct drm_riscos_import_memory im = { .address = (uintptr_t) mem, .size = sizeof mem };
+  CHECK (ioctl_ (f, DRM_IOCTL_RISCOS_IMPORT_MEMORY, &im) == 0);
+  struct drm_riscos_present_rect rr[64];
+  for (int i = 0; i < 64; i++)
+    rr[i] = (struct drm_riscos_present_rect) { i % 8 * 70, i / 8 * 50, 16, 16, i % 8 * 70, i / 8 * 50 };
+  struct drm_riscos_present a = { .handle = im.handle, .format = DRM_FORMAT_XRGB8888, .width = 640,
+				  .height = 480, .uif_height_or_stride = 2560, .rects = (uintptr_t) rr };
+  struct drm_v3d_get_param gp = { .param = DRM_V3D_PARAM_SUPPORTS_TFU };
+  for (int n = 1; n <= 64; n *= 8)
+    {
+      a.rect_count = (uint32_t) n;
+      clean_bytes = inval_bytes = 0;
+      auto_finish = 1;
+      CHECK (present_ (f, &a) == 0);
+      auto_finish = 0;
+      CHECK (ioctl_ (f, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0);
+      CHECK (clean_bytes == (uint64_t) n * 16 * 16 * 4 && inval_bytes == 0);
+      CHECK (dev->files[f].nstale == 0);
+    }
+  /* clipped by the screen; and overlapping ones no more than the whole */
+  rr[0] = (struct drm_riscos_present_rect) { 630, 470, 100, 100, 0, 0 };
+  a.rect_count = 1;
+  clean_bytes = 0;
+  auto_finish = 1;
+  CHECK (present_ (f, &a) == 0 && clean_bytes == 10 * 10 * 4);
+  rr[0] = rr[1] = (struct drm_riscos_present_rect) { 0, 0, 640, 480, 0, 0 };
+  a.rect_count = 2;
+  clean_bytes = 0;
+  CHECK (present_ (f, &a) == 0 && clean_bytes == sizeof mem);
+  auto_finish = 0;
+  CHECK (dev->stats.present_cleans == 5 && dev->stats.read_only_skips >= 5);
+  /* a job of the program's own that may write it: invalidated as before */
+  struct drm_v3d_submit_cl s = { .rcl_start = 5, .rcl_end = 6,
+				 .bo_handles = (uintptr_t) &im.handle, .bo_handle_count = 1 };
+  auto_finish = 1;
+  inval_bytes = 0;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+  moment ();
+  auto_finish = 0;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0 && inval_bytes == sizeof mem);
+  /* the TFU: the first is written, the rest only read */
+  uint32_t dst = bo_new (f, 65536, 0);
+  struct drm_v3d_submit_tfu t = { .bo_handles = { dst, im.handle } };
+  inval_bytes = 0;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_TFU, &t) == 0);
+  sim_finish (V3D_TFU);
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0 && inval_bytes == 0);
+  t.bo_handles[0] = im.handle;
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_TFU, &t) == 0);
+  sim_finish (V3D_TFU);
+  CHECK (ioctl_ (f, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0 && inval_bytes == sizeof mem);
+  finish_066 ();
+
+  /* a mode change: queued presents finish first; if what they wait for
+     doesn't, they never run */
+  for (int round = 0; round < 2; round++)
+    {
+      start_066 ();
+      f = v3d_open (dev, 1);
+      uint32_t src = bo_new (f, sizeof mem, 0);
+      a.handle = src;
+      a.rect_count = 1;
+      s.bo_handles = (uintptr_t) &src;
+      CHECK (ioctl_ (f, DRM_IOCTL_V3D_SUBMIT_CL, &s) == 0);
+      CHECK (present_ (f, &a) == 0 && !v3d_idle (dev));
+      auto_finish = !round;
+      no_finish = round;
+      v3d_present_screen_going (dev);
+      auto_finish = no_finish = 0;
+      if (!round)
+	CHECK (v3d_idle (dev));
+      else
+	{
+	  sim_finish (V3D_RENDER);		/* the program's own drawing */
+	  CHECK (!busy[V3D_RENDER] && v3d_idle (dev)
+		 && dev->lost[V3D_RENDER] == dev->completed[V3D_RENDER]);
+	}
+      finish_066 ();
+    }
+
+  /* a plain present after a scaled one waits for its cache clean */
+  start_066 ();
+  f = v3d_open (dev, 1);
+  uint32_t src = bo_new (f, 2 << 20, 0);
+  struct drm_riscos_present b = { .handle = src, .format = DRM_FORMAT_XBGR8888, .width = 256, .height = 256,
+				  .uif_height_or_stride = 256, .rect_count = 1, .rects = (uintptr_t) rr,
+				  .flags = DRM_RISCOS_PRESENT_SRC_UIF | DRM_RISCOS_PRESENT_SCALE,
+				  .scaled_width = 400, .scaled_height = 400 };
+  CHECK (present_ (f, &b) == 0);
+  b.flags = DRM_RISCOS_PRESENT_SRC_UIF;
+  CHECK (present_ (f, &b) == 0);
+  struct v3d_job *j = dev->head[V3D_RENDER];
+  CHECK (j && j->dep[V3D_CACHE_CLEAN] && j->dep[V3D_CACHE_CLEAN] == dev->emitted[V3D_CACHE_CLEAN]);
+  finish_066 ();
+
+  /* an interrupt between the look and the sleep isn't slept through */
+  waits_missed = 0;
+  volatile uint32_t ev = 7;
+  uint32_t t0 = now_cs;
+  plat_wait (&ev, 6);
+  CHECK (waits_missed == 1 && now_cs == t0);
+  plat_wait (&ev, 7);
+  CHECK (now_cs == t0 + 1);
+}
+
 int
 main (void)
 {
@@ -3575,6 +3898,9 @@ main (void)
   test_038_scale ();
   test_039_area ();
   test_045_pctr ();
+  test_066_files ();
+  test_066_jobs ();
+  test_066_presents ();
   printf ("  present: %u presents, %u rectangles, %u jobs, %u refused\n", pres[0], pres[1], pres[2], pres[3]);
   printf ("%d checks, %d failed\n", checks, failures);
   return failures != 0;

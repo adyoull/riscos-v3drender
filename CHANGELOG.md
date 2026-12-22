@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.66: the review of 0.65 fixed: frames drawn on another core, presents cleaned once, waits, and programs that end badly (22 December 2026)
+
+- **Why:** a code and performance review of 0.65 (22 December). The owner asked for its fixes.
+- **Cache work:**
+  - **Frames drawn by a thread on another core (MWC) are shown right.** Buffers of 1 MB or more were cleaned with the whole-cache operation, which reaches this core's cache and the shared one, not another core's. What a worker had just drawn could still be in its own cache, so the GPU read old pixels. While MWC is loaded, big buffers are now cleaned and invalidated by address, which reaches every core. Without MWC, the whole-cache operation stays.
+  - **A present cleans its source once,** and only the part its rectangles read. 0.31–0.65 cleaned the whole buffer again for every rectangle. A tiled source, or an RGB565 one that has to be swapped, is still cleaned whole, once.
+  - **A buffer a job only reads isn't invalidated after it** (a present's source, the TFU's inputs).
+  - **New command: `*V3DRender cache auto|whole|address`,** to compare the two ways. `*V3DRender` shows which is in use, and how much presents cleaned.
+- **Waits:** an interrupt between the look at the GPU and the processor's sleep is no longer slept through, until the next one up to 10 ms later.
+- **Programs that end badly:**
+  - **Imported memory** let go of while a job still used it after 2 s (a job may run for 5) was given back with the GPU still using it. That program's jobs are now ended first; other programs' run on.
+  - **Sync files** a program didn't close are used again when no others are free. After 256, every export failed until V3DRender was loaded again.
+  - **A program killed inside a GPU wait** no longer leaves the next one in its slot with every wait ended at once.
+- **Mode changes:** presents already asked for are finished before the mode changes. If they don't finish in a second, those not started aren't run.
+- **Smaller ones:**
+  - a present after a scaled one waits for its cache clean too;
+  - a submit with every job in use no longer fails if they all finish while it waits;
+  - a page RISC OS gives no address for is refused, not mapped to address 0;
+  - an import reads its pages' addresses last, after anything that could move them;
+  - unloading resets a GPU still at work before giving its memory back;
+  - a YUV present finds that the screen can't be drawn to before converting, not after, and survives the program closing its scratch buffer;
+  - only one callback is ever outstanding.
+- **Kit 68:** kit 67's tests, loading 0.66, and **CacheTest** (`Cache`): what presents cost with a CPU-cached source, frames drawn on another core read back from the screen, and 2,000 waits. It runs with older V3DRenders too.
+- **Tests:** host 11,451 (5,649 new, among them one for each finding the model can show), emulator 593,802, all passed. Module md5 41e0711271f73d947e91bd61c4c02e70.
+- **Pi 4** (MWC loaded, RISC3D release 0.47), CacheTest with the installed 0.64 and then 0.66:
+
+| | 0.64 | 0.66 |
+|---|---|---|
+| 40 frames drawn on another core | 40 had wrong pixels | none |
+| One 64×64 rectangle, to the end of the wait | 159 µs | 46 µs |
+| 64 rectangles of 32×16 | 3,388 µs | 355 µs |
+| — cache work in it | 3,136 µs | 29 µs |
+| A whole 1920×1080 frame | 3,246 µs | 3,360 µs |
+| — cache work in it | 111 µs | 305 µs |
+
+  - **The cost:** with MWC loaded, cleaning a whole big buffer takes about 0.2 ms more, because it has to be done by address. A program whose own GPU jobs use a big cached buffer pays that for each job.
+  - V3DJob and YUVTest passed. V3DJob's test 12 (1 MB entries) failed in the first run, straight after CacheTest, where its buffer came from kept pages; it passed on 0.64 and on 0.66 loaded afresh.
+  - **Not tried on the Pi:** a mode change with presents waiting, ending a program's jobs, and the killed program. The model tests cover those.
+  - The installed 0.64 was loaded back afterwards, with 2D on.
+
 ## 0.65: NV12 pictures narrower than their pitch fixed; SAND128 probed and left refused (21 December 2026)
 
 - **Why:** ReelHWAccel showed NV12 frames from the Pi's VideoCore through 0.64. A 426×240 picture (Y and CbCr rows 448 bytes apart) came out about 123 out on average (`ReelHWAccel/handoffs/2026-12-21-reelhwaccel-to-v3drender-pi-gpu-way-works-odd-width-sand-answer.md`).

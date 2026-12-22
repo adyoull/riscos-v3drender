@@ -202,6 +202,19 @@ drain (struct v3d_dev *v3d)
   return v3d_wait_fences (v3d, p->slot_fence, V3D_PRESENT_SLOTS, 1, deadline, 0);
 }
 
+/* (0.66) The screen mode is about to change: presents already asked for
+   are finished first, so none draws at the old screen's address with the
+   old row length afterwards. If they take over a second (they wait for
+   the programs' own drawing), those not started aren't run. */
+void
+v3d_present_screen_going (struct v3d_dev *v3d)
+{
+  struct v3d_present *p = &v3d->present;
+  if (p->file < 0 || !p->scr_handle || !drain (v3d))
+    return;
+  v3d_end_bo_jobs (v3d, v3d_lookup_bo (v3d, p->file, p->scr_handle));
+}
+
 static void
 close_handle (struct v3d_dev *v3d, uint32_t *handle)
 {
@@ -288,6 +301,11 @@ room (struct v3d_dev *v3d, uint32_t need, uint32_t *off)
   return 0;
 }
 
+struct clipped
+{
+  uint32_t dx, dy, sx, sy, w, h;
+};
+
 struct frame
 {
   uint32_t src, dst;			/* GPU addresses of the frame's origin */
@@ -334,6 +352,44 @@ frame_jobs (struct v3d_dev *v3d, int f, const struct frame *fr,
   return 0;
 }
 
+/* (0.66) The source, if the CPU caches it, cleaned to memory once a
+   present (0.31-0.65: all of it again for every rectangle's job): only
+   the rows and columns the rectangles read when they're loaded straight
+   from it, else all of it. Overlapping rectangles that add up to more
+   than the whole have it cleaned whole. */
+static int clip (const struct drm_riscos_present_rect *r, uint32_t sw, uint32_t sh,
+		 const struct v3d_screen *s, struct clipped *c);
+static void
+clean_source (struct v3d_dev *v3d, int bo, const struct drm_riscos_present *a,
+	      const struct v3d_screen *s, const struct drm_riscos_present_rect *r,
+	      uint32_t sbpp, int whole)
+{
+  const struct v3d_bo *b = &v3d->bos[bo];
+  if (!v3d_bo_cpu_cached (b))
+    return;
+  struct clipped c;
+  uint64_t bytes = 0, all = (uint64_t) b->npages * V3D_PAGE;
+  if (!whole && !b->no_cpu_writes)
+    for (uint32_t i = 0; i < a->rect_count; i++)
+      if (clip (&r[i], a->width, a->height, s, &c))
+	bytes += (uint64_t) c.w * sbpp * c.h;
+  if (whole || b->no_cpu_writes || bytes >= all)
+    {
+      v3d_bo_cpu_clean (v3d, bo);	/* (or counted as promised) */
+      bytes = b->no_cpu_writes ? 0 : all;
+    }
+  else
+    for (uint32_t i = 0; i < a->rect_count; i++)
+      if (clip (&r[i], a->width, a->height, s, &c))
+	v3d_bo_cpu_clean_rows (v3d, bo, c.sy * a->uif_height_or_stride + c.sx * sbpp,
+			       c.w * sbpp, a->uif_height_or_stride, c.h);
+  if (bytes)
+    {
+      v3d->stats.present_cleans++;
+      v3d->stats.present_clean_kb += (uint32_t) ((bytes + 1023) >> 10);
+    }
+}
+
 /* the source's format: bytes a pixel, the GPU's format, R/B swap */
 static int
 source_format (uint32_t fourcc, uint32_t *bpp, uint32_t *fmt, uint32_t *swap)
@@ -360,11 +416,6 @@ min64 (int64_t a, int64_t b)
 {
   return a < b ? a : b;
 }
-
-struct clipped
-{
-  uint32_t dx, dy, sx, sy, w, h;
-};
 
 /* a rectangle clipped to the source (sw x sh) and the screen: 0 if
    nothing is left */
@@ -1101,6 +1152,8 @@ present (struct v3d_dev *v3d, int f, struct drm_riscos_present *a)
   uint64_t sg = G_FORMAT (dfmt) | G_STRIDE (s.stride);
   uint32_t scr = p->scr_gpu + s.off;
   int src_bo = bo;
+  /* (0.66) here, once: an RGB565 source to swap is read whole */
+  clean_source (v3d, bo, a, &s, r, sbpp, uif || (sfmt == FMT_BGR565 && swap));
   /* (0.38) scaled: the texture's format (RGBA8 4, RGB565 6, R in its top
      bits as DRM's), B and R swapped for ARGB/XRGB */
   if (scale && p->draw)		/* (0.40) drawn; the texture swizzles for the screen */

@@ -255,7 +255,9 @@ class Pi4(Machine):
                 return self._fail(number, 0x1E6, "ARMop %d" % i)
             out(0, ARMOP + 8 * i)
             return
-        if base == 0x1E and r[0] == 18:           # OS_Module lookup: nothing loaded
+        if base == 0x1E and r[0] == 18:           # OS_Module lookup: nothing loaded, or MWC (0.66)
+            if self.cstr(r[1]) == "MWC" and getattr(self, "mwc", False):
+                return
             return self._fail(number, 0x102, "Module '%s' not found" % self.cstr(r[1]))
         if base == 0x35:                          # (0.29) OS_ReadModeVariable
             mv = getattr(self, "modevars", {9: 5, 0: 0x40, 11: 1919, 12: 1199, 3: 0xFFFFFFFF})
@@ -596,6 +598,39 @@ def initialise(mod, tail, early=True):
     return m.cstr(out[0] + 4) if v else None
 
 
+def test_066_mwc(m, mod):
+    """(0.66) Big buffers by address while MWC is loaded (its cores' L1s),
+    whole again when it goes; *V3DRender cache overrides. create: a 1 MB
+    cached BO's zeroes are cleaned at once."""
+    def service(n):
+        m.uc.mem_write(SCRATCH + 0x1800, b"MWC\0")
+        m.call(mod.base + mod.service, {1: n, 2: SCRATCH + 0x1800, 12: m.pw})
+
+    def whole():
+        n = m.armop_calls[1]
+        f = mod.swi(1, {0: 0})[0][0]
+        A = SCRATCH + 0x1900
+        m.uc.mem_write(A, struct.pack("<4I", 1 << 20, 0x80000000, 0, 0))
+        o, e = mod.swi(3, {0: f, 1: R["IOCTL_CREATE_BO"], 2: A})
+        check(e is None and o[0] == 0, "(0.66) a 1 MB cached BO")
+        mod.swi(2, {0: f})
+        return m.armop_calls[1] - n
+    check(whole() == 1, "(0.66) no MWC: the whole cache")
+    m.mwc = True
+    service(0xDA)
+    check(whole() == 0, "(0.66) MWC loaded: by address")
+    check(mod.command("V3DRender", "cache whole", 2) is None and whole() == 1, "(0.66) *V3DRender cache whole")
+    check(mod.command("V3DRender", "cache address", 2) is None and whole() == 0, "(0.66) *V3DRender cache address")
+    check(mod.command("V3DRender", "cache auto", 2) is None and whole() == 0, "(0.66) *V3DRender cache auto")
+    check(mod.command("V3DRender", "cache maybe", 2) is not None, "(0.66) *V3DRender cache maybe: an error")
+    m.output = ""
+    mod.command("V3DRender")
+    check("by address, for every core (MWC is loaded)" in m.output, "(0.66) the status says so")
+    m.mwc = False
+    service(0xDB)
+    check(whole() == 1, "(0.66) MWC gone (Service_ModulePostFinal): whole again")
+
+
 def main():
     data = open(sys.argv[1], "rb").read()
     m = Pi4()
@@ -626,7 +661,7 @@ def main():
 
     out, e = mod.swi(0)
     check(e is None and out[1] == 42 and out[2] == 0x000E1124, "V3DRender_Info")
-    check(out[0] == 65 and out[8] != 0, "version 0.65, statistics in r8")
+    check(out[0] == 66 and out[8] != 0, "version 0.66, statistics in r8")
     check(out[4] == 1 << 30, "(0.39) Info r4: up to 1 GB by default")
     check(struct.unpack("<I", data[0x1C:0x20])[0] == 0x5AFC0, "(0.16) the allocated SWI chunk, &5AFC0")
     stats_addr = out[8]
@@ -1158,6 +1193,7 @@ def main():
           and "ARM clock (MHz):" in m.output
           and "whole cache 3 times (from 1024 KB)" in m.output,
           "*V3DRender says where the buffers are: %d high\n%s" % (hi_n, m.output))
+    test_066_mwc(m, mod)
     for h in (bh, lh):
         ret, _ = ioctl(R["IOCTL_GEM_CLOSE"], struct.pack("<II", h, 0))
         check(ret == 0, "GEM_CLOSE %d" % h)
@@ -1891,6 +1927,11 @@ def test_031_present(data):
     check(yuv9(pitch=639) == -22, "(0.64) an odd pitch: -EINVAL")
     check(yuv9(layout=1) == -22, "(0.64) NV12 in a tiled layout: -EINVAL")
     check(yuv9(uv=640 * 480 + 4) == -22, "(0.64) a CbCr plane not 16-byte aligned: -EINVAL")
+    m.screen_da_flags = 1 << 4                            # cacheable
+    nw = len(m.writes)
+    check(yuv9() == -16 and not [v for (o, v) in m.writes[nw:] if o == 0x408],
+          "(0.66) a screen the CPU caches: -EBUSY before the conversion, not after")
+    m.screen_da_flags = 1 << 5 | 1 << 4
     nw = len(m.writes)
     check(yuv9(count=0) == 0 and not [v for (o, v) in m.writes[nw:] if o == 0x408],
           "(0.64) a YUV check without rectangles: 0, and no TFU job")
@@ -2643,7 +2684,7 @@ def test_027_log_and_options(data):
     check(any(l.startswith("HAL_IRQClear at &") for l in lines), "(0.27) HAL_IRQClear's address")
     check("registering with RISC3D" in lines and "registered with RISC3D" in lines,
           "(0.33) the registration in the log")
-    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.65: "),
+    check(m.ftypes.get("$.V3DLog") == 0xFFF and log.splitlines()[0].split(" cs  ")[1].startswith("V3DRender 0.66: "),
           "(0.27) a text file, each line timed and versioned")
     # the first interrupt, noted from a callback
     m.finish(R["INT_FRDONE"])

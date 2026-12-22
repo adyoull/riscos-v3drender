@@ -28,7 +28,7 @@ module_start:
 	.word	flags - module_start
 
 title:	.asciz	"V3DRender"
-help:	.asciz	"V3DRender\t0.65 (21 Dec 2026) Pi 4 GPU driver (V3D 4.2), after Linux's v3d"
+help:	.asciz	"V3DRender\t0.66 (22 Dec 2026) Pi 4 GPU driver (V3D 4.2), after Linux's v3d"
 swi_names:
 	.asciz	"V3DRender\0Info\0Open\0Close\0Ioctl\0Reset\0Debug\0"
 	.align	2
@@ -65,7 +65,7 @@ commands:
 	.word	reset_help - module_start
 	.word	0
 cmd_help:
-	.asciz	"*V3DRender shows the GPU, its memory and what it has done. *V3DRender 2D on|async|off turns the GPU's desktop copies and fills (window moves, scrolls, plain rectangles) on, on without waiting for each, or off; *V3DRender 2D fills on|off, the fills alone; *V3DRender 2D alongside on|off, also while a program has the GPU open (off: the CPU does them then); *V3DRender 2D limits [copy-bytes copy-rows fill-bytes fill-rows fill-bytes-a-tile], below which the CPU does them (none: the defaults, 1024 8 4096 16 0; V3DDriver's were 2048 16 16384 32 4500). *V3DRender pool <MB> [reserve <MB>] sets how much freed GPU memory is kept for programs' next buffers, between programs too (default 32 with more than 1.5 GB of RAM, else 16; 0 keeps none), and how much of it is claimed ahead while programs aren't calling (32, else 8; 0: none). *V3DRender scale draw|compute sets how windows are scaled on the screen (default compute). *V3DRender claim batch <n> sets how many pages a buffer's claim asks RISC OS for at a time (1-1024, default 64); *V3DRender claim small on|off has buffers under 64 KB take the pages the kernel picks when they're above 1 GB (default off); *V3DRender claim free on|off claims only pages nothing is using (default on; off: as the MovePages option, RISC OS moves pages in use). *V3DRender counters <event> ... (up to 32, 0 to 86) counts the GPU's performance counter events for every job, *V3DRender counters shows the totals, *V3DRender counters off stops. *V3DRender presents lists the last 32 presents asked for (file, source handle, flags, result and up to four rectangles). *V3DRender requests [zero] shows how busy the GPU was and lists programs' requests by kind: calls, time in V3DRender and time waiting for the GPU. *V3DRender sleep on|off lets the waits a program asks for run its other threads (OS_UpCall 6, for UnixLib; default off: a program then needs a !MesaLibs that asks again after EINTR, 27test11 or later). *V3DRender trace on|off adds each page claim and a line every 2048 calls to the log (V3DRender$Log).\rSyntax: *V3DRender [pool <MB> [reserve <MB>]|presents|counters [<event> ...|off]|scale draw|compute|claim batch <n>|claim small on|off|claim free on|off|requests [zero]|sleep on|off|trace on|off|2D on|async|off|fills on|off|alongside on|off|limits [5 numbers]|zero]"
+	.asciz	"*V3DRender shows the GPU, its memory and what it has done. *V3DRender 2D on|async|off turns the GPU's desktop copies and fills (window moves, scrolls, plain rectangles) on, on without waiting for each, or off; *V3DRender 2D fills on|off, the fills alone; *V3DRender 2D alongside on|off, also while a program has the GPU open (off: the CPU does them then); *V3DRender 2D limits [copy-bytes copy-rows fill-bytes fill-rows fill-bytes-a-tile], below which the CPU does them (none: the defaults, 1024 8 4096 16 0; V3DDriver's were 2048 16 16384 32 4500). *V3DRender pool <MB> [reserve <MB>] sets how much freed GPU memory is kept for programs' next buffers, between programs too (default 32 with more than 1.5 GB of RAM, else 16; 0 keeps none), and how much of it is claimed ahead while programs aren't calling (32, else 8; 0: none). *V3DRender scale draw|compute sets how windows are scaled on the screen (default compute). *V3DRender claim batch <n> sets how many pages a buffer's claim asks RISC OS for at a time (1-1024, default 64); *V3DRender claim small on|off has buffers under 64 KB take the pages the kernel picks when they're above 1 GB (default off); *V3DRender claim free on|off claims only pages nothing is using (default on; off: as the MovePages option, RISC OS moves pages in use). *V3DRender counters <event> ... (up to 32, 0 to 86) counts the GPU's performance counter events for every job, *V3DRender counters shows the totals, *V3DRender counters off stops. *V3DRender presents lists the last 32 presents asked for (file, source handle, flags, result and up to four rectangles). *V3DRender requests [zero] shows how busy the GPU was and lists programs' requests by kind: calls, time in V3DRender and time waiting for the GPU. *V3DRender sleep on|off lets the waits a program asks for run its other threads (OS_UpCall 6, for UnixLib; default off: a program then needs a !MesaLibs that asks again after EINTR, 27test11 or later). *V3DRender cache auto|whole|address sets how buffers of 1 MB or so and more are cleaned from the CPU's caches (default auto: by address while MWC is loaded, which reaches every core, else the whole cache at once). *V3DRender trace on|off adds each page claim and a line every 2048 calls to the log (V3DRender$Log).\rSyntax: *V3DRender [pool <MB> [reserve <MB>]|presents|counters [<event> ...|off]|scale draw|compute|claim batch <n>|claim small on|off|claim free on|off|requests [zero]|sleep on|off|cache auto|whole|address|trace on|off|2D on|async|off|fills on|off|alongside on|off|limits [5 numbers]|zero]"
 dump_help:
 	.asciz	"*V3DDump saves what the GPU's buffers held when a job first hung since V3DRender was loaded, with its registers, for V3DRender's tools/v3ddump.py.\rSyntax: *V3DDump <file>"
 reset_help:
@@ -85,6 +85,7 @@ service:
 	teq	r1, #0x53
 	teqne	r1, #0x45
 	teqne	r1, #0xDA
+	teqne	r1, #0xDB			@ (0.66) Service_ModulePostFinal: MWC may have gone
 	teqne	r1, #0x46
 	teqne	r1, #0x4D
 	teqne	r1, #0x8E			@ (0.23) Service_PagesUnsafe
@@ -203,6 +204,30 @@ cache_clean_range:
 	b	1b
 2:	dsb	sy
 	mov	pc, lr
+
+@ (0.66) r0 start, r1 bytes, r2 stride, r3 rows: each row's bytes, with
+@ one barrier for them all
+	.global	cache_clean_rows
+cache_clean_rows:
+	stmfd	sp!, {r4-r7, lr}
+	mrc	p15, 0, r4, c0, c0, 1		@ CTR
+	ubfx	r4, r4, #16, #4
+	mov	r5, #4
+	lsl	r5, r5, r4			@ bytes a line
+	sub	r4, r5, #1
+	dsb	sy
+1:	subs	r3, r3, #1
+	blo	3f
+	bic	r6, r0, r4
+	add	r7, r0, r1
+2:	cmp	r6, r7
+	mcrlo	p15, 0, r6, c7, c10, 1		@ DCCMVAC
+	addlo	r6, r6, r5
+	blo	2b
+	add	r0, r0, r2
+	b	1b
+3:	dsb	sy
+	ldmfd	sp!, {r4-r7, pc}
 
 	.global	cache_inval_range
 cache_inval_range:

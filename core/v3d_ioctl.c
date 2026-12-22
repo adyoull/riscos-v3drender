@@ -232,6 +232,8 @@ v3d_open (struct v3d_dev *v3d, uint32_t owner)
 	    return -V3D_ENOMEM;
 	  }
 	file->used = 1;
+	v3d->opened[f]++;		/* (0.66) */
+	v3d->in_upcall[f] = 0;		/* (0.66) */
 	file->owner = owner;
 	file->pages = file->reserve = file->peak = 0;	/* (0.49, 0.51) */
 	file->keep_only = 0;
@@ -246,7 +248,7 @@ v3d_open (struct v3d_dev *v3d, uint32_t owner)
 /* (0.60) memory a program imported may be freed (or the program end and
    RISC OS reuse its pages) as soon as it lets go of it: GEM_CLOSE, or its
    file closed. Linux pins such pages; here, wait (up to 2 s) for the jobs
-   that still use it first. */
+   that still use it first; (0.66) then they are ended. */
 static void
 wait_imported (struct v3d_dev *v3d, int bo)
 {
@@ -261,8 +263,14 @@ wait_imported (struct v3d_dev *v3d, int bo)
   v3d->stats.import_waits++;
   if (v3d_wait_fences (v3d, fences, V3D_NQ, 1, v3d_now_ns () + 2000000000LL, 0))
     {
+      /* (0.66) a job may run for 5 s if it keeps moving, or wait behind
+	 others: 0.60-0.65 went on, with the GPU still using memory that
+	 was no longer the program's. Its file's jobs are ended instead */
       v3d->stats.import_wait_timeouts++;
-      plat_log (v3d, "Imported memory let go of while the GPU still used it", 0);
+      v3d->stats.import_ended++;
+      v3d_end_file_jobs (v3d, v3d->bos[bo].file);
+      v3d_service (v3d);
+      plat_log (v3d, "Jobs ended: imported memory let go of while they used it", 0);
     }
 }
 
@@ -296,6 +304,15 @@ v3d_close (struct v3d_dev *v3d, int f)
   plat_free (file->handles);
   plat_free (file->syncobjs);
   memset (file, 0, sizeof *file);
+  /* (0.66) a program killed inside a wait's UpCall 6 never comes back to
+     count itself out: the next one in this slot had every wait ended */
+  v3d->opened[f]++;
+  v3d->in_upcall[f] = 0;
+  /* (0.66) its sync files: another program may have been given one, so
+     they stay, to be used again when no others are free */
+  for (int i = 0; i < V3D_MAX_SYNC_FILES; i++)
+    if (v3d->sync_file_used[i] == 1 && v3d->sync_file_file[i] == f)
+      v3d->sync_file_used[i] = 2;
   /* (0.31) the last program gone: PRESENT's file too (its jobs keep
      what they use until they finish) */
   if (!v3d_internal_file (v3d, f) && v3d->present.file >= 0 && !v3d_programs_open (v3d))
@@ -681,6 +698,9 @@ v3d_signal_syncobj (struct v3d_dev *v3d, int f, uint32_t handle)
     }
 }
 
+/* (0.66) PRESENT's own jobs (the next three) don't clean their BOs: the
+   only one the CPU may cache is the program's source, which v3d_present
+   cleans once, not again for each rectangle; and they only read it. */
 /* (0.31) PRESENT's jobs: a render job on the program's file, with BOs by
    index (the program's source, PRESENT's list, screen and staging) */
 int
@@ -696,10 +716,10 @@ v3d_submit_render (struct v3d_dev *v3d, int f, uint32_t start, uint32_t end,
   job->a.cl.start = start;
   job->a.cl.end = end;
   job->bos = job->few;
+  job->nwritten = 0;			/* (0.66) none the CPU caches */
   for (uint32_t i = 0; i < n; i++)
     {
       v3d_bo_get (v3d, bos[i]);
-      v3d_bo_cpu_clean (v3d, bos[i]);
       job->bos[job->nbos++] = bos[i];
     }
   add_syncobj_dep (v3d, f, job, in_sync);
@@ -748,10 +768,10 @@ v3d_submit_draw (struct v3d_dev *v3d, int f, uint32_t bcl_start, uint32_t bcl_en
   bin->a.cl.end = bcl_end;
   bin->a.cl.render = render;
   render->bos = render->few;
+  render->nwritten = 0;			/* (0.66) */
   for (uint32_t i = 0; i < n; i++)
     {
       v3d_bo_get (v3d, bos[i]);
-      v3d_bo_cpu_clean (v3d, bos[i]);
       render->bos[render->nbos++] = bos[i];
     }
   add_syncobj_dep (v3d, f, bin, in_sync);
@@ -798,10 +818,10 @@ v3d_submit_compute (struct v3d_dev *v3d, int f, const uint32_t cfg[7],
   for (int i = 0; i < 7; i++)
     job->a.csd.cfg[i] = cfg[i];
   job->bos = job->few;
+  job->nwritten = 0;			/* (0.66) none the CPU caches */
   for (uint32_t i = 0; i < n; i++)
     {
       v3d_bo_get (v3d, bos[i]);
-      v3d_bo_cpu_clean (v3d, bos[i]);
       job->bos[job->nbos++] = bos[i];
     }
   add_syncobj_dep (v3d, f, job, in_sync);
@@ -816,6 +836,13 @@ v3d_submit_compute (struct v3d_dev *v3d, int f, const uint32_t cfg[7],
       add_dep (cj, cf);
       v3d_push_job (v3d, cj);
       last = cj;
+      /* (0.66) a later job on these BOs waits for the clean too: its own
+	 pixels could reach memory before this job's did */
+      for (uint32_t i = 0; i < job->nbos; i++)
+	{
+	  v3d->bos[job->bos[i]].last[V3D_CACHE_CLEAN] = cj->seq;
+	  v3d_pub_bo (v3d, job->bos[i]);
+	}
     }
   if (out_sync)
     attach_fences (v3d, f, last, out_sync);
@@ -841,6 +868,7 @@ submit_tfu (struct v3d_dev *v3d, int f, struct drm_v3d_submit_tfu *args)
   if (!job)
     return -V3D_ENOMEM;
   job->a.tfu = *args;
+  job->nwritten = 1;			/* (0.66) the first is the output */
   add_syncobj_dep (v3d, f, job, args->in_sync);
   /* the first handle is the output BO, the others inputs; 0 ends */
   uint32_t n = 0;
@@ -992,15 +1020,22 @@ syncobj_handle (struct v3d_dev *v3d, int f, struct drm_syncobj_handle *args, int
 	return -V3D_ENOENT;
       if (!s->has_fence)
 	return -V3D_EINVAL;
-      for (int i = 0; i < V3D_MAX_SYNC_FILES; i++)
+      /* a free one, else (0.66) one whose program has gone and whose job
+	 is done */
+      int pick = -1;
+      for (int i = 0; i < V3D_MAX_SYNC_FILES && pick < 0; i++)
 	if (!v3d->sync_file_used[i])
-	  {
-	    v3d->sync_file_used[i] = 1;
-	    v3d->sync_files[i] = s->f;
-	    args->fd = i + 1;
-	    return 0;
-	  }
-      return -V3D_ENOMEM;
+	  pick = i;
+      for (int i = 0; i < V3D_MAX_SYNC_FILES && pick < 0; i++)
+	if (v3d->sync_file_used[i] == 2 && v3d_fence_done (v3d, v3d->sync_files[i]))
+	  pick = i;
+      if (pick < 0)
+	return -V3D_ENOMEM;
+      v3d->sync_file_used[pick] = 1;
+      v3d->sync_file_file[pick] = (int8_t) f;
+      v3d->sync_files[pick] = s->f;
+      args->fd = pick + 1;
+      return 0;
     }
   if (args->flags != DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE)
     return -V3D_EINVAL;
@@ -1247,9 +1282,15 @@ v3d_fini (struct v3d_dev *v3d)
   uint32_t t0 = plat_time_cs ();
   while (!v3d_idle (v3d) && plat_time_cs () - t0 < 100)
     {
+      uint32_t seen = v3d->events;
       v3d_service (v3d);
-      plat_wait ();
+      if (!v3d_idle (v3d))
+	plat_wait (&v3d->events, seen);
     }
+  /* (0.66) still at work: reset, so that nothing uses the memory given
+     back below, and the waiting jobs' fences are done */
+  if (!v3d_idle (v3d))
+    v3d_cancel_all (v3d);
   unsigned s = plat_irq_off ();
   v3d_irq_disable (v3d);
   for (int q = 0; q < V3D_HW_QUEUES; q++)

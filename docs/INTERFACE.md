@@ -36,7 +36,7 @@ raised for those.
 | `DRM_IOCTL_GET_CAP` | `DRM_CAP_SYNCOBJ` only | |
 | `DRM_IOCTL_SYNCOBJ_CREATE`, `_DESTROY`, `_RESET`, `_SIGNAL` | yes | |
 | `DRM_IOCTL_SYNCOBJ_WAIT` | yes | `timeout_nsec` is absolute on V3DRender's clock: `OS_ReadMonotonicTime * 10,000,000` ns; `INT64_MAX` for ever. `WAIT_FOR_SUBMIT` on a sync object with no fence waits until the timeout (jobs are submitted at once, so none will come). |
-| `DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD` | sync files only | `EXPORT_SYNC_FILE`: the "fd" is a number from 1 |
+| `DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD` | sync files only | `EXPORT_SYNC_FILE`: the "fd" is a number from 1. 256 at once; (0.66) those of programs that have gone are used again when no others are free |
 | `DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE` | sync files only | `IMPORT_SYNC_FILE` |
 | `DRM_IOCTL_RISCOS_SYNC_FILE_WAIT` | RISC OS | for libsync's `sync_wait (fd, ms)`; ms -1 for ever |
 | `DRM_IOCTL_RISCOS_SYNC_FILE_CLOSE` | RISC OS | for `close (fd)` on a sync file |
@@ -100,6 +100,9 @@ Both are RISC OS only, in `include/drm/drm.h`.
 - The BO is mapped cacheable (write-back) for the CPU.
 - V3DRender cleans its lines from the CPU's caches when a job that lists
   it is submitted.
+- (0.66) Threads on other cores (MWC) may draw into it: with MWC loaded,
+  buffers of any size are cleaned by address, which reaches every core.
+  Before 0.66, buffers of 1 MB or more could miss another core's last writes.
 - After such a job, it cleans and invalidates them (0.11-0.13: invalidated
   only) before the file's next request returns. So once a wait has seen the job finish, the CPU reads what the
   GPU wrote.
@@ -117,7 +120,8 @@ drm_riscos_import_memory { __u64 address; __u32 size, handle, offset, flags;
   them in the GPU's MMU. Nothing is copied or zeroed.
 - `MMAP_BO` gives back the program's own address.
 - (0.60) **Letting go waits for the GPU:** `GEM_CLOSE` of an imported BO,
-  or closing the file, first waits (up to 2 s) for jobs still using it. The
+  or closing the file, first waits (up to 2 s) for jobs still using it;
+  (0.66) after that, the file's jobs are ended (as failed) before it returns. The
   program may then free the memory, or end and have RISC OS reuse its pages,
   at once (Linux pins such pages instead). `*V3DRender` counts these waits.
 - The caches are kept as for a cached BO, unless `flags` has
@@ -440,7 +444,7 @@ RISC3D 0.17 (`2026-12-20-risc3d-0.17-unified-spec.md`) adds `RISC3D_Wait` (&5AF8
   - The one exception is a wait made inside another wait's UpCall 6 (MWC serving a forwarded SWI there). It can't block without risking a deadlock, so it gives -EINTR (4) at once, as since 0.58; the caller asks again.
   - A GPU reset completes a lost job's fence, so a wait never hangs. If the fence's own job was lost (the last one lost on its queue), the wait gives -EIO (5).
 - **Present word 7, flags:** 1 vsync (-EOPNOTSUPP), 2 scale, 4 bilinear, 8 `CPU_WROTE`, 16 `FENCE`.
-  - `CPU_WROTE` is accepted and changes nothing: V3DRender cleans a CPU-cached source at every submit, flag or not.
+  - `CPU_WROTE` is accepted and changes nothing: V3DRender cleans a CPU-cached source at every present, flag or not. (0.66) Once a present, and only the rows and columns its rectangles read; a tiled source whole.
 - **A probe** (`handle` 0 and `rect_count` 0) ignores format, layout, pitch and size.
 - **-ESTALE (116):** each file remembers the screen it last presented to or probed: the framestore's physical address, the bank, the size, the pixel format and the line length.
   - A drawing present (`rect_count` > 0) to another screen gives -ESTALE once and notes the new one, so the next present draws.

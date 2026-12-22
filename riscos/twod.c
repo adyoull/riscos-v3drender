@@ -430,7 +430,10 @@ twod_mode_changing (void)
   twod.vrender_known = 0;
   forget ();
   if (v3d)
-    v3d_2d_forget_screen (v3d);
+    {
+      v3d_2d_forget_screen (v3d);
+      v3d_present_screen_going (v3d);	/* (0.66) */
+    }
 }
 
 void

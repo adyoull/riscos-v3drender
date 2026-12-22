@@ -42,7 +42,7 @@
 #include "plat_pi4.h"
 #include "twod.h"
 
-#define VERSION 65		/* 0.65 */
+#define VERSION 66		/* 0.66 */
 #define SWI_BASE 0x5AFC0
 #ifndef OS_SetVarVal
 #define OS_SetVarVal		0x24
@@ -100,6 +100,7 @@ static uint32_t screen_seen[V3D_MAX_FILES];
 /* (0.64) each file's YUV scratch BO (its handle) and size */
 static uint32_t yuv_scratch[V3D_MAX_FILES];	/* the scratch BO's handle in the file */
 static uint32_t yuv_scratch_bytes[V3D_MAX_FILES];
+static uint16_t yuv_scratch_bo[V3D_MAX_FILES];	/* (0.66) which BO it was: the program could close it */
 
 static void
 log_once (uint32_t bit, const char *text)
@@ -215,6 +216,22 @@ pi4_trace (const char *what, uint32_t a, uint32_t b)
    when RISC OS next leaves SVC mode */
 extern void callback_entry (void);
 static int callback_pending;
+/* (0.66) one at a time, asked and noted with interrupts off: two could be
+   added (the interrupt's between them), and only one was removed when
+   V3DRender was killed */
+static int
+add_callback (void)
+{
+  unsigned s = plat_irq_off ();
+  if (!callback_pending)
+    {
+      regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
+      callback_pending = !swix_regs (OS_AddCallBack, &r);
+    }
+  int ok = callback_pending;
+  plat_irq_restore (s);
+  return ok;
+}
 /* (0.48) the reserve: a ticker every 5 cs asks for a callback when a
    chunk of pages is due to be claimed ahead (v3d_pool_ahead_due: no
    program has called for a while); the callback claims it */
@@ -258,9 +275,8 @@ tick_c (void)
     v3d_sleep_deadlines (dev);		/* (0.52) */
   if (!dev || !inited || callback_pending || ahead_due || !v3d_pool_ahead_due (dev))
     return;
-  regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
-  if (!swix_regs (OS_AddCallBack, &r))
-    callback_pending = 1, ahead_due = 1;
+  if (add_callback ())
+    ahead_due = 1;
 }
 
 /* (0.56) 64-bit by 32-bit division without libgcc (no __aeabi_uldivmod
@@ -468,11 +484,9 @@ void
 v3d_later (void)
 {
   /* (0.59) or done[] waits for cache work */
-  if (callback_pending || !dev || !(dev->page_work_due || dev->pub_due))
+  if (!dev || !(dev->page_work_due || dev->pub_due))
     return;
-  regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
-  if (!swix_regs (OS_AddCallBack, &r))
-    callback_pending = 1;
+  add_callback ();
 }
 static void *hal_irqclear;
 static unsigned hal_sb;
@@ -542,9 +556,7 @@ irq_c (void)
 	  for (int q = 0; q < V3D_HW_QUEUES; q++)
 	    first_active |= dev->active[q] != 0;
 	}
-      regs r = {{ (unsigned) callback_entry, (unsigned) private_word }};
-      if (!swix_regs (OS_AddCallBack, &r))
-	callback_pending = 1;
+      add_callback ();
     }
   if (dev && inited)
     {
@@ -1369,6 +1381,9 @@ yuv_tfu_present (int f, uint32_t *w, uint32_t ttype, uint32_t icfg, uint32_t iia
     return -V3D_EINVAL;
   /* the scratch: RGBA8888, UIF without XOR, padded to UIF columns */
   uint32_t ph = (height + 7) & ~7u, need = ((tw + 31) & ~31u) * ph * 4;
+  /* (0.66) its handle is in the program's list: closed there? */
+  if (yuv_scratch[f] && v3d_lookup_bo (dev, f, yuv_scratch[f]) != yuv_scratch_bo[f])
+    yuv_scratch[f] = yuv_scratch_bytes[f] = 0;
   if (yuv_scratch_bytes[f] < need)
     {
       if (yuv_scratch[f])
@@ -1384,6 +1399,7 @@ yuv_tfu_present (int f, uint32_t *w, uint32_t ttype, uint32_t icfg, uint32_t iia
       if (e)
 	return e;
       yuv_scratch[f] = c.handle;
+      yuv_scratch_bo[f] = (uint16_t) v3d_lookup_bo (dev, f, c.handle);
       yuv_scratch_bytes[f] = need;
     }
   uint32_t scr_gpu;
@@ -1552,12 +1568,16 @@ gpu_call (regs *r)
 	/* (0.62) -ESTALE: a drawing present to a screen not the one this
 	   file last saw gives it once, noting the new one; a probe only
 	   notes it */
+	int unusable = 0;		/* (0.66) why the screen can't be drawn to now */
 	if (dev->present_screen)
 	  {
 	    struct v3d_screen sc;
 	    memset (&sc, 0, sizeof sc);
-	    if (!dev->present_screen (dev, &sc))
+	    unusable = dev->present_screen (dev, &sc);
+	    if (!unusable)
 	      {
+		if (sc.cached)
+		  unusable = -V3D_EBUSY;
 		uint32_t sig = screen_sig (&sc), was = screen_seen[f];
 		screen_seen[f] = sig;
 		if (w[10] && was && was != sig)
@@ -1569,6 +1589,8 @@ gpu_call (regs *r)
 	  }
 	if (yuv)
 	  {
+	    if (unusable && w[10])
+	      return unusable;		/* (0.66) before the conversion, not after */
 	    uint32_t jobs = dev->present.jobs;
 	    dev->in_fence = in_fence;
 	    int ret = yuv_present (f, w);
@@ -1881,6 +1903,16 @@ mod_swi (unsigned number, regs *r)
   return ERR (err_swi);
 }
 
+static int module_present (const char *name);
+
+/* (0.66) MWC: programs' threads on the other cores (plat_pi4.c's
+   cache_whole) */
+static void
+look_for_mwc (void)
+{
+  pi4_mwc = module_present ("MWC");
+}
+
 void
 mod_service (regs *r)
 {
@@ -1943,8 +1975,12 @@ mod_service (regs *r)
 	    registered = 0;			/* a new RISC3D knows nothing of us */
 	    register_risc3d ();
 	  }
+	look_for_mwc ();		/* (0.66) */
 	break;
       }
+    case 0xDB:				/* (0.66) Service_ModulePostFinal */
+      look_for_mwc ();
+      break;
     }
 }
 
@@ -2357,6 +2393,7 @@ init (const char *tail, void *pw)
       return ERR (err_nogpu);
     }
   pi4_cache_init ();
+  look_for_mwc ();
   /* (0.35) The GPU's memory (its 256 MB area, the page table and the
      binner's reserve) and its interrupt are taken when it is first used
      (a program opening it, or the desktop's 2D), not at load: RISC OS's
@@ -2761,6 +2798,18 @@ mod_command (int index, const char *tail, int argc)
 	  if ((tail[0] | 32) != 'o' || ((tail[1] | 32) != 'n' && (tail[1] | 32) != 'f'))
 	    return ERR (err_syntax);
 	  sleep_setting ((tail[1] | 32) == 'n');
+	  return 0;
+	}
+      /* (0.66) *V3DRender cache auto|whole|address (plat_pi4.c) */
+      if (word_is (tail, "cache"))
+	{
+	  tail += 5;
+	  while (*tail == ' ')
+	    tail++;
+	  int m = word_is (tail, "auto") ? 0 : word_is (tail, "whole") ? 1 : word_is (tail, "address") ? 2 : -1;
+	  if (m < 0)
+	    return ERR (err_syntax);
+	  pi4_cache_mode = m;
 	  return 0;
 	}
       /* (0.40) *V3DRender scale draw|compute: how PRESENT scales */
@@ -3171,7 +3220,18 @@ memory_done:;
   write_dec (pi4_cache_threshold () / 1024);
   write0 (" KB); ");
   write_dec (s->cache_skipped);		/* (0.40) */
-  write0 (" not needed (promised at an import)");
+  write0 (" not needed (promised at an import), ");
+  write_dec (s->read_only_skips);	/* (0.66) */
+  write0 (" (only read)");
+  newline ();
+  write0 ("  big buffers:         ");	/* (0.66) */
+  write0 (pi4_cache_mode == 1 ? "the whole cache at once (set)" : pi4_cache_mode == 2 ? "by address (set)"
+	  : pi4_mwc ? "by address, for every core (MWC is loaded)" : "the whole cache at once");
+  write0 ("; presents cleaned ");
+  write_dec (s->present_cleans);
+  write0 (", ");
+  write_dec (s->present_clean_kb);
+  write0 (" KB");
   newline ();
   /* (0.17) the desktop's copies and fills */
   write0 ("Desktop copies (2D):   ");
@@ -3362,7 +3422,7 @@ memory_done:;
       write_dec (s->import_waits);
       write0 (" times (waited for its jobs; ");
       write_dec (s->import_wait_timeouts);
-      write0 (" over 2 s)");
+      write0 (" over 2 s, its program's jobs ended)");	/* (0.66) */
       newline ();
     }
   if (dev->pctr.n)			/* (0.45) */
